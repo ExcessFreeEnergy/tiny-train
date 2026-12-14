@@ -1,62 +1,68 @@
 #!/usr/bin/env python3
 """
-harness.py - Subprocess execution wrapper, OOM-Safe Micro-Batch Sweeper, and Telemetry Parser.
-Supports Transient 3-Phase Suite Execution: Batch Optimization -> BEAM Compiler Search -> SwiGLU Fusion.
+harness.py - Non-destructive Subprocess Benchmark Harness & 3-Phase Optimization Suite.
+Phases:
+  1. OOM-Safe Micro-Batch Saturation Sweep
+  2. BEAM Compiler Search Sweep (0 -> 2 -> 4)
+  3. Parameter-Matched SwiGLU vs GELU & FUSE_OPTIM Evaluation (with rollback on regression)
 """
+
+# ruff: noqa: E402
+
+from __future__ import annotations
 
 import argparse
 import copy
 import json
 import os
 import re
+import selectors
 import subprocess
 import sys
+import tempfile
 import time
+from typing import Any
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+
+from src.config import default_d_ff, get_project_root, load_json_config
 
 
-def load_config(config_path: str | None = None) -> dict:
-    candidates = []
-    if config_path:
-        candidates.append(config_path)
-    candidates.extend(["conf/best_config.json", "conf/config.json", "best_config.json", "config.json"])
-    for path in candidates:
-        if path and os.path.exists(path):
-            with open(path) as f:
-                return json.load(f)
-    else:
+def load_base_config(config_path: str | None = None, model_size: str | None = None) -> dict[str, Any]:
+    cfg = load_json_config(config_path)
+    if not cfg:
         cfg = {
+            "MODEL_SIZE": model_size or "125M",
             "MICRO_BATCH_SIZE": 16,
             "GRAD_ACCUMULATION_STEPS": 4,
             "DEFAULT_FLOAT": "BFLOAT16",
             "ALLOW_TF32": 1,
-            "BEAM": 4,
-            "TC": 1,
-            "TENSOR_CORES": 1,
+            "BEAM": 2,
+            "FUSE_OPTIM": 0,
+            "MASTER_WEIGHTS": 1,
             "JIT": 1,
             "USE_SWIGLU": 1,
             "USE_ROPE": 1,
             "PAD_VOCAB_MULTIPLE": 128,
-            "PAD_VOCAB_POWER_OF_2": 1,
+            "PAD_VOCAB_POWER_OF_2": 0,
             "SEQUENCE_LENGTH": 256,
-            "LEARNING_RATE": 4e-4,
-            "NUM_STEPS": 20,
-            "VOCAB_SIZE": 13970,
-            "D_MODEL": 768,
-            "N_LAYERS": 12,
-            "N_HEADS": 12,
-            "D_FF": 3072,
+            "LEARNING_RATE": 3e-4,
+            "WEIGHT_DECAY": 0.1,
+            "CLIP_NORM": 1.0,
+            "NUM_STEPS": 10,
+            "DATASET": "tinystories",
         }
-    if "BEAM" in os.environ:
-        try:
-            cfg["BEAM"] = int(os.environ["BEAM"])
-        except ValueError:
-            cfg["BEAM"] = os.environ["BEAM"]
+    if model_size:
+        cfg["MODEL_SIZE"] = model_size
+    elif "MODEL_SIZE" not in cfg:
+        cfg["MODEL_SIZE"] = "125M"
     return cfg
 
 
-def parse_telemetry_from_output(output_text: str) -> dict:
-    """Parse JSON telemetry block and scan tinygrad DEBUG=2 kernel lines for Arithmetic Intensity."""
-    base_metrics = {}
+def parse_telemetry_from_output(output_text: str) -> dict[str, Any]:
+    """Parse JSON telemetry block and optional tinygrad DEBUG=2 kernel lines."""
+    base_metrics: dict[str, Any] = {}
 
     match = re.search(r"=== HARNESS TELEMETRY METRICS ===\s*(\{.*?\})\s*=================================", output_text, re.DOTALL)
     if match:
@@ -66,11 +72,10 @@ def parse_telemetry_from_output(output_text: str) -> dict:
             pass
 
     kernel_regex = re.compile(r"(\d+\.\d+|\d+)\s*ms.*?\s*(\d+\.\d+|\d+)\s*GFLOPS.*?\s*(\d+\.\d+|\d+)\s*GB/s")
-
     mem_bound_kernels = 0
     total_kernels = 0
-    gflops_list = []
-    gbps_list = []
+    gflops_list: list[float] = []
+    gbps_list: list[float] = []
 
     for line in output_text.splitlines():
         k_match = kernel_regex.search(line)
@@ -79,47 +84,33 @@ def parse_telemetry_from_output(output_text: str) -> dict:
             total_kernels += 1
             gflops_list.append(gflops)
             gbps_list.append(gbps)
-
             if gbps > 600.0 and gflops < 15000.0:
                 mem_bound_kernels += 1
 
-    nan_detected = "NaN/Inf detected" in output_text or "nan" in output_text.lower()
-    oom_detected = "OutOfMemory" in output_text or "CUDA error: out of memory" in output_text or "OOM" in output_text or "NV_ERR_NO_MEMORY" in output_text
-    wait_timeout_detected = (
-        "Wait timeout" in output_text
-        or "signal is not set to" in output_text
-        or "timeline_signal.wait" in output_text
-        or "TRAINER ERROR" in output_text
-        or "weakref" in output_text
-    )
-    recursion_detected = "RecursionError" in output_text or "recursion limit" in output_text or "recursion depth" in output_text
+    nan_detected = bool(re.search(r"\b(?:NaN|Inf|nan|inf)\b|invalid loss|NaN/Inf", output_text))
+    oom_detected = any(s in output_text for s in ("OutOfMemory", "CUDA error: out of memory", "NV_ERR_NO_MEMORY", "MemoryError"))
+    wait_timeout_detected = any(s in output_text for s in ("Wait timeout", "signal is not set to", "timeline_signal.wait", "TRAINER ERROR"))
+    recursion_detected = any(s in output_text.lower() for s in ("recursionerror", "recursion limit", "recursion depth"))
 
     if "step_time_ms" not in base_metrics:
-        step_times = [float(m) for m in re.findall(r"(?:time|step_time)=([0-9.]+)\s*ms", output_text)]
-        avg_step_ms = float(sum(step_times)) / len(step_times) if step_times else 9999.0
-        base_metrics["step_time_ms"] = round(avg_step_ms, 3)
+        step_times = [float(m) for m in re.findall(r"Step:\s*([0-9.]+)ms", output_text)]
+        base_metrics["step_time_ms"] = round(sum(step_times) / len(step_times), 3) if step_times else 99999.0
 
     if "final_loss" not in base_metrics:
-        losses = [float(m) for m in re.findall(r"loss=([0-9.]+)", output_text)]
+        losses = [float(m) for m in re.findall(r"Loss:\s*([0-9.]+)", output_text)]
         base_metrics["final_loss"] = round(losses[-1], 4) if losses else 999.0
 
-    if "peak_gflops" not in base_metrics or base_metrics["peak_gflops"] == 0:
-        gflops_vals = [float(m) for m in re.findall(r"GFLOPS=([0-9.]+)", output_text)]
-        base_metrics["peak_gflops"] = round(max(gflops_vals), 1) if gflops_vals else (round(max(gflops_list), 1) if gflops_list else 0.0)
-
-    if "mfu_pct" not in base_metrics or base_metrics["mfu_pct"] == 0:
-        mfu_vals = [float(m) for m in re.findall(r"MFU=([0-9.]+)\%", output_text)]
-        base_metrics["mfu_pct"] = round(max(mfu_vals), 2) if mfu_vals else round((base_metrics.get("peak_gflops", 0) / 330000.0) * 100.0, 2)
-
-    if "avg_bandwidth_gbps" not in base_metrics or base_metrics["avg_bandwidth_gbps"] == 0:
-        base_metrics["avg_bandwidth_gbps"] = round(sum(gbps_list) / max(1, len(gbps_list)), 1) if gbps_list else 0.0
-
-    avg_gflops = sum(gflops_list) / max(1, len(gflops_list)) if gflops_list else base_metrics.get("peak_gflops", 0)
-    avg_gbps = sum(gbps_list) / max(1, len(gbps_list)) if gbps_list else max(1.0, base_metrics.get("avg_bandwidth_gbps", 1.0))
-    arithmetic_intensity = round(avg_gflops / max(1.0, avg_gbps), 2)
-
-    stall_ratio = round((mem_bound_kernels / max(1, total_kernels)) * 100.0, 1)
-    status = "MEMORY_BOUND" if stall_ratio > 40.0 else "COMPUTE_OPTIMIZED"
+    if total_kernels > 0:
+        avg_gflops = sum(gflops_list) / total_kernels
+        avg_gbps = sum(gbps_list) / total_kernels
+        arithmetic_intensity: float | None = round(avg_gflops / max(1.0, avg_gbps), 2)
+        stall_ratio: float | None = round((mem_bound_kernels / total_kernels) * 100.0, 1)
+        status = "MEMORY_BOUND" if stall_ratio > 40.0 else "COMPUTE_OPTIMIZED"
+        base_metrics.setdefault("avg_bandwidth_gbps", round(avg_gbps, 1))
+    else:
+        arithmetic_intensity = None
+        stall_ratio = None
+        status = "UNKNOWN"
 
     base_metrics.update(
         {
@@ -128,27 +119,32 @@ def parse_telemetry_from_output(output_text: str) -> dict:
             "memory_bound_kernel_pct": stall_ratio,
             "arithmetic_intensity": arithmetic_intensity,
             "status": status,
-            "nan_detected": base_metrics.get("nan_detected", nan_detected),
+            "nan_detected": base_metrics.get("nan_detected", False) or nan_detected,
             "oom_detected": oom_detected,
             "wait_timeout_detected": wait_timeout_detected,
             "recursion_detected": recursion_detected,
-            "jit_active": base_metrics.get("jit_active", "Warmup complete" in output_text or "JIT Warmup complete" in output_text),
+            "jit_active": base_metrics.get("jit_active", "JIT Warmup complete" in output_text),
         }
     )
-
     return base_metrics
 
 
-def run_harness(
-    config_path: str = "conf/config.json",
-    timeout_sec: int = 3600,
+def run_harness_config(
+    config: dict[str, Any],
+    timeout_sec: int = 1800,
     beam_dev_timeout: int | None = None,
     debug_level: int | None = None,
     disable_debug: bool = False,
-) -> dict:
-    config = load_config(config_path)
+    save_score: bool = True,
+) -> dict[str, Any]:
+    """Run train_production.py in a temporary trial config without mutating conf/config.json."""
+    cfg = copy.deepcopy(config)
+    model_size = str(cfg.get("MODEL_SIZE", "125M"))
+    num_steps = max(4, int(cfg.get("NUM_STEPS", 10)))
+    cfg["NUM_STEPS"] = num_steps
+
     print("=== Tinygrad Training Optimization Harness ===")
-    print(f"Configuration: {json.dumps(config, indent=2)}")
+    print(f"Trial Config: {json.dumps(cfg, indent=2)}")
 
     env = os.environ.copy()
     if disable_debug or debug_level == 0:
@@ -156,84 +152,130 @@ def run_harness(
     elif debug_level is not None:
         env["DEBUG"] = str(debug_level)
     else:
-        env["DEBUG"] = os.environ.get("DEBUG", "2")
+        env["DEBUG"] = os.environ.get("DEBUG", "0")
 
-    env["TINYCACHE"] = "1"
-    # Prevents buffer overflows on 700+ kernel queues
-    env["HCQ"] = "1"
-    env["BEAM"] = os.environ.get("BEAM", str(config.get("BEAM", 4)))
-    env["TC"] = str(config.get("TC", 1))
-    env["TENSOR_CORES"] = str(config.get("TENSOR_CORES", 1))
+    # Trial config values must NEVER be shadowed by ambient shell BEAM/FUSE_OPTIM
+    env["BEAM"] = str(cfg.get("BEAM", 0))
+    env["FUSE_OPTIM"] = str(cfg.get("FUSE_OPTIM", 0))
+    env["TC"] = "1"
+    env["CACHELEVEL"] = "2"
+    env["ALLOW_TF32"] = str(cfg.get("ALLOW_TF32", 1))
+    env["DEFAULT_FLOAT"] = str(cfg.get("DEFAULT_FLOAT", "BFLOAT16"))
+    env["JIT"] = str(cfg.get("JIT", 1))
     if beam_dev_timeout is not None:
         env["BEAM_DEV_TIMEOUT"] = str(beam_dev_timeout)
-    else:
-        env["BEAM_DEV_TIMEOUT"] = os.environ.get("BEAM_DEV_TIMEOUT", "60")
-    env["ALLOW_TF32"] = str(config.get("ALLOW_TF32", 1))
-    env["DEFAULT_FLOAT"] = str(config.get("DEFAULT_FLOAT", "BFLOAT16"))
-    env["JIT"] = str(config.get("JIT", 1))
+    elif "BEAM_DEV_TIMEOUT" not in env:
+        env["BEAM_DEV_TIMEOUT"] = "30"
 
-    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    project_root = get_project_root()
     env["PYTHONPATH"] = f"{project_root}:{os.path.dirname(__file__)}:{env.get('PYTHONPATH', '')}"
 
-    script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "train_production.py")
-    num_steps = str(config.get("NUM_STEPS", 10))
-    cmd = [sys.executable, script_path, "--model-size", "125M", "--total-steps", num_steps, "--config", config_path]
-    if "DATASET" in config:
-        cmd.extend(["--dataset", str(config["DATASET"])])
-    if env["DEBUG"] == "0":
-        cmd.append("--disable-debug")
-    print(f"\nExecuting payload: {' '.join(cmd)}")
-    print(f"⏱️ Hard Timeout Limit: {timeout_sec}s ({timeout_sec // 60} minutes max per run)\n")
-    t0 = time.time()
+    os.makedirs(os.path.join(project_root, "conf"), exist_ok=True)
+    fd, trial_path = tempfile.mkstemp(prefix=".harness_trial_", suffix=".json", dir=os.path.join(project_root, "conf"))
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(cfg, f, indent=2)
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=env,
-        text=True,
-        bufsize=1,
-    )
+        script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "train_production.py")
+        cmd = [
+            sys.executable,
+            script_path,
+            "--model-size",
+            model_size,
+            "--total-steps",
+            str(num_steps),
+            "--eval-interval",
+            str(num_steps + 1),
+            "--log-interval",
+            str(max(1, num_steps)),
+            "--no-curriculum",
+            "--no-save",
+            "--config",
+            trial_path,
+        ]
+        if "DATASET" in cfg:
+            cmd.extend(["--dataset", str(cfg["DATASET"])])
+        if env["DEBUG"] == "0":
+            cmd.append("--disable-debug")
 
-    output_lines = []
-    last_heartbeat = time.time()
-    timed_out = False
+        print(f"\nExecuting: {' '.join(cmd)}")
+        print(f"⏱️ Hard Timeout Limit: {timeout_sec}s (BEAM={env['BEAM']}, FUSE_OPTIM={env['FUSE_OPTIM']})\n")
+        t0 = time.time()
 
-    while True:
-        line = proc.stdout.readline()
-        now = time.time()
-        elapsed = now - t0
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+        assert proc.stdout is not None
+        os.set_blocking(proc.stdout.fileno(), False)
+        sel = selectors.DefaultSelector()
+        sel.register(proc.stdout, selectors.EVENT_READ)
 
-        if line:
-            output_lines.append(line)
-            sys.stdout.write(f"[{time.strftime('%H:%M:%S')}] {line}")
-            sys.stdout.flush()
-            last_heartbeat = now
+        chunks: list[str] = []
+        partial = ""
+        last_heartbeat = time.time()
+        timed_out = False
 
-        if not line and proc.poll() is not None:
-            break
+        try:
+            while True:
+                now = time.time()
+                elapsed = now - t0
+                if elapsed > timeout_sec:
+                    timed_out = True
+                    print(f"\n🚨 [TIMEOUT WATCHDOG] Subprocess exceeded {timeout_sec}s! Killing...")
+                    proc.kill()
+                    proc.wait()
+                    break
 
-        if elapsed > timeout_sec:
-            timed_out = True
-            print(f"\n🚨 [TIMEOUT GUARDIAN] Subprocess exceeded {timeout_sec}s limit! Killing hanging process...")
-            proc.kill()
-            proc.wait()
-            break
+                events = sel.select(timeout=0.5)
+                if events:
+                    raw = proc.stdout.read(65536)
+                    if raw:
+                        text = raw.decode("utf-8", errors="replace")
+                        chunks.append(text)
+                        partial += text
+                        while "\n" in partial:
+                            line, partial = partial.split("\n", 1)
+                            sys.stdout.write(f"[{time.strftime('%H:%M:%S')}] {line}\n")
+                        sys.stdout.flush()
+                        last_heartbeat = time.time()
+                    elif proc.poll() is not None:
+                        break
+                else:
+                    if proc.poll() is not None:
+                        # Drain any remaining buffered bytes
+                        raw = proc.stdout.read()
+                        if raw:
+                            text = raw.decode("utf-8", errors="replace")
+                            chunks.append(text)
+                            partial += text
+                        break
+                    if now - last_heartbeat > 10.0:
+                        sys.stdout.write(f"[{time.strftime('%H:%M:%S')}] ⏳ Compiling / Executing... ({elapsed:.1f}s / {timeout_sec}s)\n")
+                        sys.stdout.flush()
+                        last_heartbeat = now
 
-        if now - last_heartbeat > 10.0:
-            sys.stdout.write(f"[{time.strftime('%H:%M:%S')}] ⏳ Compiling / Executing... (Elapsed: {elapsed:.1f}s / {timeout_sec}s max)\n")
-            sys.stdout.flush()
-            last_heartbeat = now
+            if partial:
+                sys.stdout.write(f"[{time.strftime('%H:%M:%S')}] {partial}\n")
+                sys.stdout.flush()
+        finally:
+            sel.close()
+            proc.stdout.close()
+    finally:
+        if os.path.exists(trial_path):
+            os.remove(trial_path)
 
-        time.sleep(0.1)
-
-    full_output = "".join(output_lines)
+    full_output = "".join(chunks)
     t1 = time.time()
 
     if timed_out:
         print(f"❌ Subprocess TIMED OUT after {t1 - t0:.2f}s")
-        metrics = {
+        metrics: dict[str, Any] = {
             "step_time_ms": 99999.0,
+            "tokens_per_sec": 0.0,
+            "samples_per_sec": 0.0,
             "final_loss": 999.0,
             "peak_gflops": 0.0,
             "mfu_pct": 0.0,
@@ -245,7 +287,7 @@ def run_harness(
             "status": "TIMED_OUT",
         }
     else:
-        print(f"✅ Subprocess completed with return code {proc.returncode} in {t1 - t0:.2f}s")
+        print(f"✅ Subprocess exited ({proc.returncode}) in {t1 - t0:.2f}s")
         metrics = parse_telemetry_from_output(full_output)
         if proc.returncode != 0:
             metrics["incompatible_config"] = True
@@ -260,318 +302,246 @@ def run_harness(
             else:
                 metrics["error_type"] = "SUBPROCESS_FAILED"
 
-    score_file = "conf/score.json"
-    os.makedirs(os.path.dirname(score_file), exist_ok=True)
-    with open(score_file, "w") as f:
-        json.dump(metrics, f, indent=2)
+    if save_score:
+        score_file = os.path.join(project_root, "conf", "score.json")
+        os.makedirs(os.path.dirname(score_file), exist_ok=True)
+        with open(score_file, "w") as f:
+            json.dump(metrics, f, indent=2)
+        print(f"Saved results to '{score_file}'")
 
     print("\n--- SCORE TELEMETRY RESULTS ---")
     print(json.dumps(metrics, indent=2))
     print("-------------------------------\n")
-    print(f"Saved results to '{score_file}'")
-
     return metrics
 
 
+def _is_valid_run(m: dict[str, Any]) -> bool:
+    return not (
+        m.get("incompatible_config") or m.get("oom_detected") or m.get("nan_detected") or m.get("wait_timeout_detected") or m.get("tokens_per_sec", 0.0) <= 0.0
+    )
+
+
 def find_optimal_batch_size(
-    base_config: dict,
+    base_config: dict[str, Any],
     target_effective_batch: int | None = None,
     grad_accum_candidates: list[int] | None = None,
-    max_effective_batch: int = 512,
+    max_effective_batch: int = 256,
     full_sweep: bool = True,
+    timeout_sec: int = 1800,
     beam_dev_timeout: int | None = None,
     debug_level: int | None = None,
     disable_debug: bool = False,
-) -> tuple[int, int]:
-    """Run OOM-Safe Micro-Batch & Grad Accumulation Grid Sweep to discover optimal hardware settings."""
-    print("\n🔍 === Phase 1: Micro-Batch & Grad Accumulation Grid Sweep ===")
+) -> tuple[int, int, float]:
+    """Sweep micro-batch sizes safely under BEAM=0, optimizing tokens/sec."""
+    print("\n🔍 === Phase 1: Micro-Batch Saturation Sweep (BEAM=0) ===")
+    micro_batch_candidates = [4, 8, 16, 32, 64, 128]
     if grad_accum_candidates is None:
-        grad_accum_candidates = [1, 2, 4, 8, 16, 32]
+        grad_accum_candidates = [1, 4, 8, 16]
 
-    micro_batch_candidates = [16, 32, 64, 128, 256]
-    best_throughput = 0.0
+    best_tok_s = 0.0
     best_batch = int(base_config.get("MICRO_BATCH_SIZE", 16))
     best_accum = int(base_config.get("GRAD_ACCUMULATION_STEPS", 4))
-    max_failed_accum: int | None = None
+    prev_mb_best_tok_s = 0.0
 
-    for test_batch in micro_batch_candidates:
-        batch_has_valid_run = False
-        for test_accum in grad_accum_candidates:
-            if max_failed_accum is not None and test_accum >= max_failed_accum:
-                print(
-                    f"⏩ [SKIP CUTOFF] MICRO_BATCH_SIZE={test_batch}, GRAD_ACCUM={test_accum} skipped "
-                    f"(GRAD_ACCUM >= {max_failed_accum} failed at lower/equal micro-batch size)"
-                )
-                break
-
-            eff_batch = test_batch * test_accum
-            if eff_batch > max_effective_batch and test_accum > 1:
+    for test_mb in micro_batch_candidates:
+        if target_effective_batch is not None:
+            if test_mb > target_effective_batch:
                 continue
+            ga_list = [max(1, target_effective_batch // test_mb)]
+        else:
+            ga_list = [ga for ga in grad_accum_candidates if test_mb * ga <= max_effective_batch] or [1]
 
-            config = copy.deepcopy(base_config)
-            config["MICRO_BATCH_SIZE"] = test_batch
-            config["GRAD_ACCUMULATION_STEPS"] = test_accum
-            if "BEAM" in os.environ:
-                try:
-                    config["BEAM"] = int(os.environ["BEAM"])
-                except ValueError:
-                    config["BEAM"] = os.environ["BEAM"]
-            else:
-                config["BEAM"] = base_config.get("BEAM", 2)
-            config["NUM_STEPS"] = 3
+        mb_had_success = False
+        mb_best_tok_s = 0.0
 
-            os.makedirs("conf", exist_ok=True)
-            with open("conf/config.json", "w") as f:
-                json.dump(config, f, indent=2)
+        for test_ga in ga_list:
+            trial = copy.deepcopy(base_config)
+            trial["MICRO_BATCH_SIZE"] = test_mb
+            trial["GRAD_ACCUMULATION_STEPS"] = test_ga
+            trial["BEAM"] = 0
+            trial["NUM_STEPS"] = max(8, int(base_config.get("NUM_STEPS", 10)))
 
-            print(f"\n[SWEEP] Testing MICRO_BATCH_SIZE={test_batch}, GRAD_ACCUM={test_accum} (Eff Batch={eff_batch})...")
-            metrics = run_harness(
-                "conf/config.json",
+            print(f"\n[SWEEP] Testing MB={test_mb}, GA={test_ga} (EffBatch={test_mb * test_ga})...")
+            m = run_harness_config(
+                trial,
+                timeout_sec=timeout_sec,
                 beam_dev_timeout=beam_dev_timeout,
                 debug_level=debug_level,
                 disable_debug=disable_debug,
             )
 
-            if metrics.get("incompatible_config") or metrics.get("oom_detected") or metrics.get("nan_detected") or metrics.get("wait_timeout_detected"):
-                err_type = metrics.get("error_type", "INCOMPATIBLE_CONFIG")
-                if max_failed_accum is None or test_accum < max_failed_accum:
-                    max_failed_accum = test_accum
-                print(
-                    f"⚠️ [INCOMPATIBLE CONFIG] MICRO_BATCH_SIZE={test_batch}, GRAD_ACCUM={test_accum} failed ({err_type}). "
-                    f"Capping max GRAD_ACCUM < {max_failed_accum} for all larger micro-batch sizes."
-                )
+            if not _is_valid_run(m):
+                print(f"⚠️ [REJECTED] MB={test_mb}, GA={test_ga} failed ({m.get('error_type', 'ERROR')}).")
                 break
 
-            batch_has_valid_run = True
-            step_time_ms = metrics.get("step_time_ms", 9999.0)
-            throughput = (eff_batch / (step_time_ms / 1000.0)) if step_time_ms > 0 else 0.0
-            ai = metrics.get("arithmetic_intensity", 0.0)
+            mb_had_success = True
+            tok_s = float(m.get("tokens_per_sec", 0.0))
+            mb_best_tok_s = max(mb_best_tok_s, tok_s)
+            print(f"[SWEEP RESULT] MB={test_mb}, GA={test_ga}: {tok_s:,.1f} tok/s | MFU: {m.get('mfu_pct', 0):.2f}% | Step: {m.get('step_time_ms', 0):.2f}ms")
 
-            print(f"[SWEEP RESULT] MB={test_batch}, GA={test_accum} (Eff={eff_batch}): {throughput:.1f} smp/s | AI: {ai:.2f} | Step Time: {step_time_ms:.2f}ms")
+            if tok_s > best_tok_s:
+                best_tok_s = tok_s
+                best_batch = test_mb
+                best_accum = test_ga
 
-            if throughput > best_throughput:
-                best_throughput = throughput
-                best_batch = test_batch
-                best_accum = test_accum
-
-        if not batch_has_valid_run:
-            print(f"[OOM Limit] Stopping sweep at MICRO_BATCH_SIZE={test_batch}")
+        if not mb_had_success:
+            print(f"[OOM/Limit] Stopping micro-batch sweep at MB={test_mb}")
             break
 
-    print(
-        f"\n✅ Winning Configuration Locked: MICRO_BATCH_SIZE={best_batch}, GRAD_ACCUM={best_accum} ({best_throughput:.1f} smp/s, Eff Batch={best_batch * best_accum})"
-    )
-    final_cfg = copy.deepcopy(base_config)
-    final_cfg["MICRO_BATCH_SIZE"] = best_batch
-    final_cfg["GRAD_ACCUMULATION_STEPS"] = best_accum
-    os.makedirs("conf", exist_ok=True)
-    with open("conf/config.json", "w") as f:
-        json.dump(final_cfg, f, indent=2)
-    with open("conf/best_config.json", "w") as f:
-        json.dump(final_cfg, f, indent=2)
+        if not full_sweep and prev_mb_best_tok_s > 0 and mb_best_tok_s < prev_mb_best_tok_s * 1.05:
+            print(f"[Early Stop] Gain < 5% ({prev_mb_best_tok_s:,.0f} -> {mb_best_tok_s:,.0f} tok/s). Locking MB={best_batch}.")
+            break
+        prev_mb_best_tok_s = max(prev_mb_best_tok_s, mb_best_tok_s)
 
-    return best_batch, best_accum
+    print(f"\n✅ Phase 1 Winner: MB={best_batch}, GA={best_accum} ({best_tok_s:,.1f} tok/s)")
+    return best_batch, best_accum, best_tok_s
 
 
 def run_transient_suite(
-    base_config: dict,
+    base_config: dict[str, Any],
     target_effective_batch: int | None = None,
     grad_accum_candidates: list[int] | None = None,
     full_sweep: bool = True,
     skip_batch_sweep: bool = False,
-    timeout_sec: int = 3600,
+    timeout_sec: int = 1800,
     beam_dev_timeout: int | None = None,
     max_beam: int | None = None,
     debug_level: int | None = None,
     disable_debug: bool = False,
-) -> dict:
-    """Run Transient Harness Suite: Batch Optimization -> BEAM Search -> SwiGLU Fusion."""
+) -> dict[str, Any]:
+    """Run 3-phase optimization suite: Batch Saturation -> BEAM Search -> SwiGLU/GELU & FUSE_OPTIM."""
     print("\n=======================================================")
-    print("🚀 STARTING TRANSIENT HARNESS OPTIMIZATION SUITE")
-    if skip_batch_sweep:
-        print("Sequence: [SKIPPED Batch Sweep] -> BEAM Compiler Search -> SwiGLU Fusion")
-    else:
-        print("Sequence: Batch Optimization -> BEAM Compiler Search -> SwiGLU Fusion")
-    print(f"⏱️ Subprocess Timeout Limit: {timeout_sec}s ({timeout_sec // 60} mins)")
-    if beam_dev_timeout == 0:
-        print("⚡ BEAM Compiler Timeout: DISABLED (BEAM_DEV_TIMEOUT=0)")
-    elif beam_dev_timeout is not None:
-        print(f"⏱️ BEAM Compiler Timeout: {beam_dev_timeout}s (BEAM_DEV_TIMEOUT={beam_dev_timeout})")
+    print("🚀 STARTING 3-PHASE HARNESS OPTIMIZATION SUITE")
+    print(f"Model Size: {base_config.get('MODEL_SIZE', '125M')} | Timeout: {timeout_sec}s")
     print("=======================================================\n")
 
     current_config = copy.deepcopy(base_config)
+    current_config["NUM_STEPS"] = max(8, int(current_config.get("NUM_STEPS", 10)))
 
-    # 1. Batch Optimization Phase
+    # Phase 1: Micro-batch saturation
     if skip_batch_sweep:
-        print(f"⏩ [SKIP BATCH SWEEP] Using existing batch settings: MICRO_BATCH_SIZE={current_config.get('MICRO_BATCH_SIZE', 64)}")
+        print(f"⏩ [SKIP BATCH SWEEP] Keeping MB={current_config.get('MICRO_BATCH_SIZE')}, GA={current_config.get('GRAD_ACCUMULATION_STEPS')}")
     else:
-        winning_batch, winning_accum = find_optimal_batch_size(
+        mb, ga, _ = find_optimal_batch_size(
             current_config,
             target_effective_batch=target_effective_batch,
             grad_accum_candidates=grad_accum_candidates,
             full_sweep=full_sweep,
+            timeout_sec=timeout_sec,
             beam_dev_timeout=beam_dev_timeout,
             debug_level=debug_level,
             disable_debug=disable_debug,
         )
-        current_config["MICRO_BATCH_SIZE"] = winning_batch
-        current_config["GRAD_ACCUMULATION_STEPS"] = winning_accum
+        current_config["MICRO_BATCH_SIZE"] = mb
+        current_config["GRAD_ACCUMULATION_STEPS"] = ga
 
-    # 2. BEAM Compiler Search Phase
-    best_beam = 0
-    best_step_time = 99999.0
-
-    beam_candidates = [0, 1, 2, 4]
-    if "BEAM" in os.environ:
-        try:
-            env_beam_val = int(os.environ["BEAM"])
-            if env_beam_val not in beam_candidates:
-                beam_candidates.append(env_beam_val)
-                beam_candidates.sort()
-        except ValueError:
-            pass
-
+    # Phase 2: BEAM compiler search
+    beam_candidates = [0, 2, 4]
     if max_beam is not None:
-        beam_candidates = [b for b in beam_candidates if b <= max_beam]
-        if not beam_candidates:
-            beam_candidates = [0]
+        beam_candidates = [b for b in beam_candidates if b <= max_beam] or [0]
 
-    beam_str = " -> ".join(map(str, beam_candidates))
-    print(f"\n🔍 === Phase 2: BEAM Compiler Search Sweep (BEAM={beam_str}) ===")
+    print(f"\n🔍 === Phase 2: BEAM Compiler Search ({' -> '.join(map(str, beam_candidates))}) ===")
+    best_beam = beam_candidates[0]
+    best_tok_s = 0.0
+    best_metrics: dict[str, Any] = {}
 
     for beam_val in beam_candidates:
-        print(f"\n[BEAM SWEEP] Evaluating BEAM={beam_val}...")
-        current_config["BEAM"] = beam_val
-        current_config["NUM_STEPS"] = 3
-        os.makedirs("conf", exist_ok=True)
-        with open("conf/config.json", "w") as f:
-            json.dump(current_config, f, indent=2)
-
-        m = run_harness(
-            "conf/config.json",
+        trial = copy.deepcopy(current_config)
+        trial["BEAM"] = beam_val
+        m = run_harness_config(
+            trial,
             timeout_sec=timeout_sec,
             beam_dev_timeout=beam_dev_timeout,
             debug_level=debug_level,
             disable_debug=disable_debug,
         )
-        step_ms = m.get("step_time_ms", 99999.0)
-        gflops = m.get("peak_gflops", 0.0)
-        mfu = m.get("mfu_pct", 0.0)
-
-        print(f"[BEAM RESULT] BEAM={beam_val}: Step Time={step_ms:.2f}ms | GFLOPS={gflops:.1f} | MFU={mfu:.2f}%")
-
-        if not m.get("nan_detected") and not m.get("oom_detected") and (step_ms < best_step_time or beam_val == 0):
-            best_step_time = step_ms
+        tok_s = float(m.get("tokens_per_sec", 0.0))
+        print(f"[BEAM RESULT] BEAM={beam_val}: {tok_s:,.1f} tok/s | MFU={m.get('mfu_pct', 0):.2f}% | Loss={m.get('final_loss')}")
+        if _is_valid_run(m) and tok_s > best_tok_s:
+            best_tok_s = tok_s
             best_beam = beam_val
+            best_metrics = m
 
     current_config["BEAM"] = best_beam
-    print(f"\n✅ Winning BEAM Compiler Level Locked: BEAM={best_beam} ({best_step_time:.2f}ms)")
+    print(f"\n✅ Phase 2 Winner: BEAM={best_beam} ({best_tok_s:,.1f} tok/s)")
 
-    # 3. SwiGLU Activation Fusion Phase
-    print("\n🔍 === Phase 3: SwiGLU Activation Fusion Evaluation ===")
-    for swiglu_val in [1]:
-        current_config["USE_SWIGLU"] = swiglu_val
-        os.makedirs("conf", exist_ok=True)
-        with open("conf/config.json", "w") as f:
-            json.dump(current_config, f, indent=2)
+    # Phase 3: Parameter-matched SwiGLU vs GELU & FUSE_OPTIM evaluation (with rollback)
+    print("\n🔍 === Phase 3: Architecture (SwiGLU vs GELU) & FUSE_OPTIM Sweep ===")
+    candidates = [
+        ("SwiGLU=1, FUSE_OPTIM=0", 1, 0),
+        ("SwiGLU=0, FUSE_OPTIM=0", 0, 0),
+        ("SwiGLU=1, FUSE_OPTIM=1", 1, 1),
+    ]
+    best_swiglu = int(current_config.get("USE_SWIGLU", 1))
+    best_fuse = int(current_config.get("FUSE_OPTIM", 0))
+    best_mfu = float(best_metrics.get("mfu_pct", 0.0))
 
-        print(f"\n[SWIGLU EVAL] Testing USE_SWIGLU={swiglu_val}...")
-        m = run_harness(
-            "conf/config.json",
+    for label, swiglu_val, fuse_val in candidates:
+        trial = copy.deepcopy(current_config)
+        trial["USE_SWIGLU"] = swiglu_val
+        trial["FUSE_OPTIM"] = fuse_val
+        trial.pop("D_FF", None)  # Let ModelConfig select parameter-matched d_ff
+        print(f"\n[PHASE 3] Testing {label}...")
+        m = run_harness_config(
+            trial,
             timeout_sec=timeout_sec,
             beam_dev_timeout=beam_dev_timeout,
             debug_level=debug_level,
             disable_debug=disable_debug,
         )
-        step_ms = m.get("step_time_ms", 99999.0)
-        gflops = m.get("peak_gflops", 0.0)
-        mfu = m.get("mfu_pct", 0.0)
-        print(f"[SWIGLU RESULT] USE_SWIGLU={swiglu_val}: Step Time={step_ms:.2f}ms | GFLOPS={gflops:.1f} | MFU={mfu:.2f}%")
+        tok_s = float(m.get("tokens_per_sec", 0.0))
+        mfu = float(m.get("mfu_pct", 0.0))
+        print(f"[PHASE 3 RESULT] {label}: {tok_s:,.1f} tok/s | MFU={mfu:.2f}%")
+        if _is_valid_run(m) and tok_s > best_tok_s * 1.005:
+            best_tok_s = tok_s
+            best_mfu = mfu
+            best_swiglu = swiglu_val
+            best_fuse = fuse_val
+        else:
+            print(f"↩️ Not faster than current winner ({best_tok_s:,.1f} tok/s), keeping previous setting.")
 
-        if step_ms <= best_step_time:
-            best_step_time = step_ms
-            print(f"✅ SwiGLU Option USE_SWIGLU={swiglu_val} selected!")
-            break
+    current_config["USE_SWIGLU"] = best_swiglu
+    current_config["FUSE_OPTIM"] = best_fuse
+    from src.config import MODEL_PRESETS
 
-    # Save final optimized configuration
-    os.makedirs("conf", exist_ok=True)
-    with open("conf/config.json", "w") as f:
-        json.dump(current_config, f, indent=2)
-    with open("conf/best_config.json", "w") as f:
+    d_model = MODEL_PRESETS[current_config["MODEL_SIZE"]]["d_model"]
+    current_config["D_FF"] = default_d_ff(d_model, bool(best_swiglu))
+
+    best_path = os.path.join(get_project_root(), "conf", "best_config.json")
+    os.makedirs(os.path.dirname(best_path), exist_ok=True)
+    with open(best_path, "w") as f:
         json.dump(current_config, f, indent=2)
 
     print("\n=======================================================")
-    print("🏆 TRANSIENT HARNESS SUITE COMPLETE!")
-    print("Optimal Configuration Saved to 'conf/best_config.json':")
+    print("🏆 3-PHASE HARNESS SUITE COMPLETE!")
+    print(f"Winner: {best_tok_s:,.1f} tok/s | MFU={best_mfu:.2f}% -> Saved to '{best_path}':")
     print(json.dumps(current_config, indent=2))
     print("=======================================================\n")
-
     return current_config
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Tinygrad Harness with Transient Optimization Suite")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Tinygrad Non-Destructive Optimization Harness")
+    parser.add_argument("--model-size", choices=["15M", "28M", "125M"], default=None, help="Target model scale")
+    parser.add_argument("--config", type=str, default=None, help="Base config path (default: conf/best_config.json or conf/config.json)")
     parser.add_argument("--sweep-batch", action="store_true", default=False, help="Run OOM-safe micro-batch discovery sweep")
-    parser.add_argument("--run-suite", action="store_true", default=False, help="Run full transient 3-phase optimization suite")
-    parser.add_argument("--skip-batch-sweep", action="store_true", default=False, help="Skip Phase 1 micro-batch sweep in suite execution")
-    parser.add_argument(
-        "--grad-accum-list",
-        type=str,
-        default="1,2,4,8,16,32",
-        help="Comma-separated list of candidate gradient accumulation steps to test (default: 1,2,4,8,16,32)",
-    )
-    parser.add_argument(
-        "--target-effective-batch",
-        "--effective-batch",
-        type=int,
-        default=None,
-        help="Target effective batch size for batch sweep (default: 256 or derived from config)",
-    )
-    parser.add_argument(
-        "--no-full-sweep",
-        dest="full_sweep",
-        action="store_false",
-        default=True,
-        help="Stop batch sweep early when throughput gain < 5%%",
-    )
-    parser.add_argument("--timeout", type=int, default=3600, help="Subprocess timeout limit in seconds (default: 3600s / 60 mins)")
-    parser.add_argument(
-        "--disable-beam-timeout", "--no-beam-timeout", action="store_true", default=False, help="Disable BEAM compiler dev timeout (sets BEAM_DEV_TIMEOUT=0)"
-    )
-    parser.add_argument("--beam-dev-timeout", type=int, default=None, help="BEAM compiler dev timeout in seconds (default: 60, set to 0 to disable)")
-    parser.add_argument(
-        "--max-beam",
-        "--max-beam-level",
-        type=int,
-        default=None,
-        help="Maximum BEAM compiler level to evaluate during BEAM search sweep (e.g., 1)",
-    )
-    parser.add_argument("--disable-debug", "--no-debug", action="store_true", default=False, help="Disable tinygrad debug output (sets DEBUG=0)")
-    parser.add_argument("--debug-level", "--debug", type=int, default=None, help="Set tinygrad DEBUG level (e.g. 0, 1, 2)")
+    parser.add_argument("--run-suite", action="store_true", default=False, help="Run full 3-phase optimization suite")
+    parser.add_argument("--skip-batch-sweep", action="store_true", default=False, help="Skip Phase 1 micro-batch sweep")
+    parser.add_argument("--grad-accum-list", type=str, default="1,4,8,16", help="Comma-separated grad accumulation candidates")
+    parser.add_argument("--target-effective-batch", "--effective-batch", type=int, default=None, help="Target effective batch size")
+    parser.add_argument("--no-full-sweep", dest="full_sweep", action="store_false", default=True, help="Stop batch sweep early when gain < 5%%")
+    parser.add_argument("--timeout", type=int, default=1800, help="Subprocess timeout in seconds")
+    parser.add_argument("--disable-beam-timeout", "--no-beam-timeout", action="store_true", default=False, help="Disable BEAM dev timeout")
+    parser.add_argument("--beam-dev-timeout", type=int, default=None, help="BEAM compiler dev timeout in seconds")
+    parser.add_argument("--max-beam", "--max-beam-level", type=int, default=None, help="Max BEAM level to evaluate")
+    parser.add_argument("--disable-debug", "--no-debug", action="store_true", default=False, help="Disable tinygrad DEBUG output")
+    parser.add_argument("--debug-level", "--debug", type=int, default=None, help="Set tinygrad DEBUG level")
     args = parser.parse_args()
 
     beam_timeout = 0 if args.disable_beam_timeout else args.beam_dev_timeout
-    if beam_timeout is None and "BEAM_TIMEOUT" in os.environ:
-        try:
-            beam_timeout = int(os.environ["BEAM_TIMEOUT"])
-        except ValueError:
-            pass
-    if beam_timeout is None and "BEAM_DEV_TIMEOUT" in os.environ:
-        try:
-            beam_timeout = int(os.environ["BEAM_DEV_TIMEOUT"])
-        except ValueError:
-            pass
-
-    max_beam = args.max_beam
-    if max_beam is None and "MAX_BEAM" in os.environ:
-        try:
-            max_beam = int(os.environ["MAX_BEAM"])
-        except ValueError:
-            pass
-
     grad_accum_candidates = [int(x.strip()) for x in args.grad_accum_list.split(",") if x.strip().isdigit()]
 
-    cfg = load_config()
+    cfg = load_base_config(args.config, model_size=args.model_size)
     if args.run_suite:
         run_transient_suite(
             cfg,
@@ -581,23 +551,29 @@ def main():
             skip_batch_sweep=args.skip_batch_sweep,
             timeout_sec=args.timeout,
             beam_dev_timeout=beam_timeout,
-            max_beam=max_beam,
+            max_beam=args.max_beam,
             debug_level=args.debug_level,
             disable_debug=args.disable_debug,
         )
     elif args.sweep_batch:
-        find_optimal_batch_size(
+        mb, ga, _ = find_optimal_batch_size(
             cfg,
             target_effective_batch=args.target_effective_batch,
             grad_accum_candidates=grad_accum_candidates,
             full_sweep=args.full_sweep,
+            timeout_sec=args.timeout,
             beam_dev_timeout=beam_timeout,
             debug_level=args.debug_level,
             disable_debug=args.disable_debug,
         )
+        cfg["MICRO_BATCH_SIZE"] = mb
+        cfg["GRAD_ACCUMULATION_STEPS"] = ga
+        best_path = os.path.join(get_project_root(), "conf", "best_config.json")
+        with open(best_path, "w") as f:
+            json.dump(cfg, f, indent=2)
     else:
-        run_harness(
-            "conf/config.json",
+        run_harness_config(
+            cfg,
             timeout_sec=args.timeout,
             beam_dev_timeout=beam_timeout,
             debug_level=args.debug_level,

@@ -4,7 +4,7 @@ High-performance, hardware-optimized Transformer model training and inference en
 
 ## Objectives & Target Performance
 
-- **Target Model Architecture**: 125M Parameter Transformer (`d_model=768`, `n_layers=12`, `n_heads=12`, `d_ff=3072`, `vocab_size=14,080` padded).
+- **Target Model Architecture**: 125M Parameter Transformer (`d_model=768`, `n_layers=12`, `n_heads=12`, `d_ff=2048` parameter-matched SwiGLU, `vocab_size=14,080` padded).
 - **End Goal**: Complete a **2.6 Billion token** Chinchilla-optimal pre-training run on FineWeb across 3 curriculum phases.
 
 ---
@@ -51,11 +51,13 @@ tiny_train/
 │   └── score.json
 ├── src/                      # Source code modules
 │   ├── __init__.py
-│   ├── chat_engine.py        # Stateful JIT Warm LLM Chat Engine
-│   ├── model.py              # Transformer model architecture
-│   ├── train_production.py   # Production training engine
-│   ├── harness.py            # Optimization suite & execution wrapper
-│   ├── optimize.py           # Automated transient optimization loop with TUI
+│   ├── config.py             # Presets, checkpoint metadata, env setup & FLOPs
+│   ├── chat_engine.py        # Unified JIT Warm LLM Inference & Chat Engine
+│   ├── model.py              # Transformer architecture & first-class LoRA
+│   ├── optim.py              # Mixed-precision FP32-master AdamW & grad clipping
+│   ├── train_production.py   # Production training engine & curriculum runner
+│   ├── harness.py            # Non-destructive optimization & benchmark suite
+│   ├── prepare_dataset.py    # Dataset download, formatting & blend verification
 │   └── retokenize.py         # Dataset tokenization script
 ├── chat.py                   # Textual Interactive TUI Chat Application
 ├── run.py                    # Inference CLI harness & TUI launcher
@@ -107,15 +109,15 @@ BEAM_DEV_TIMEOUT=5 uv run python src/harness.py --run-suite --skip-batch-sweep
 ```
 
 #### Run Full Suite with Disk Cache & No BEAM Timeout (Recommended for Production Runs):
-Enables `TINYCACHE=1` for instant disk-cached kernel re-runs, skips the batch sweep (uses locked config), and removes the BEAM compiler timeout. Pipe output to a numbered log file for audit:
+Skips the batch sweep (uses locked config) and removes the BEAM compiler timeout. Pipe output to a numbered log file for audit:
 ```bash
-TINYCACHE=1 uv run python src/harness.py --run-suite --skip-batch-sweep --no-beam-timeout | tee run{training_iteration}.log
+uv run python src/harness.py --run-suite --skip-batch-sweep --no-beam-timeout | tee logs/run.log
 ```
 
 #### Run Suite Capped at Specific BEAM Level (e.g. Max BEAM 1):
-Enables `USE_SWIGLU=1`, `TINYCACHE=1`, and `BEAM_TIMEOUT=0`, capping the BEAM search level to beam 1 using `--max-beam 1`:
+Caps the BEAM search level using `--max-beam 1`:
 ```bash
-USE_SWIGLU=1 TINYCACHE=1 BEAM_TIMEOUT=0 uv run python src/harness.py --run-suite --skip-batch-sweep --no-beam-timeout --max-beam 1 | tee logs/run22.log
+uv run python src/harness.py --run-suite --skip-batch-sweep --no-beam-timeout --max-beam 1 | tee logs/run_beam1.log
 ```
 
 #### Run Micro-Batch Sweep Only:
@@ -150,7 +152,7 @@ python src/harness.py
 | `D_MODEL` | `int` | `768` | Transformer hidden dimension (125M model) |
 | `N_LAYERS` | `int` | `12` | Number of Transformer layers |
 | `N_HEADS` | `int` | `12` | Number of attention heads |
-| `D_FF` | `int` | `3072` | Feed-forward inner dimension |
+| `D_FF` | `int` | `2048` | Feed-forward inner dimension (parameter-matched SwiGLU) |
 
 ---
 

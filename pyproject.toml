@@ -22,6 +22,7 @@ gigatoken = { workspace = true }
 
 [dependency-groups]
 dev = [
+    "pytest>=8.0.0",
     "ruff>=0.16.1",
 ]
 
@@ -33,3 +34,6 @@ exclude = ["gigatoken"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]
 ignore = ["E501"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

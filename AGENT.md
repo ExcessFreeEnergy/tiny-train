@@ -46,7 +46,7 @@ When instructed to optimize training throughput and overcome memory bandwidth st
 - Stop when throughput (`samples/sec`) gain is < 5% or OOM occurs. Lock in this winning micro-batch size.
 
 ### Phase 3: BEAM Layout Search (Fast Zone ~2 Mins)
-- With tensor shapes locked in, set `BEAM=2` (or `BEAM=4`). Ensure tight `@TinyJit` micro-batch scoping and `TINYCACHE=1` are enabled. Initial search completes in ~2 minutes, and subsequent re-runs load from `~/.cache/tinygrad/cache.db` in <2 seconds.
+- With tensor shapes locked in, set `BEAM=2` (or `BEAM=4`). Ensure tight `@TinyJit` micro-batch scoping and `CACHELEVEL=2` are enabled. Initial search completes in ~2 minutes, and subsequent re-runs load from `~/.cache/tinygrad/cache.db` in <2 seconds.
 
 ### Phase 4: SwiGLU Activation Fusion
 - Test SwiGLU MLP blocks (`USE_SWIGLU=1` in `conf/config.json` or `SwiGLUMLP` in `src/model.py`) to increase arithmetic intensity (`(x @ w1).silu() * (x @ w3) @ w2`).
@@ -63,10 +63,10 @@ When instructed to optimize training throughput and overcome memory bandwidth st
 - **Rule 3:** ALWAYS use Fused RoPE directly inside `CausalSelfAttention` (`apply_rope(q)` and `apply_rope(k)`), eliminating standalone position embedding VRAM reads/writes.
 
 ### C. Zero Intermediate Flushes & Split @TinyJit Scoping
-- **Rule 4:** NEVER call `.realize()`, `.item()`, or `.numpy()` inside `model.forward()`.
+- **Rule 4:** NEVER call `.realize()`, `.item()`, or `.numpy()` inside `model.__call__()`.
 - **Rule 5:** Defer `.item()` loss evaluation in `src/train_production.py` ONLY to designated logging steps.
-- **Rule 6:** ALWAYS split `@TinyJit` into `accum_step` (micro-batch forward/backward pass) and `opt_step` (optimizer step + in-place gradient zeroing via `.assign()`).
-- **Rule 7:** Pre-allocate `.grad` zero tensors for all parameters after weight realization, and pass `.contiguous().realize()` micro-batch slices to guarantee static JIT input tensor metadata.
+- **Rule 6:** ALWAYS split `@TinyJit` into `accum_step` (micro-batch forward/backward pass) and `opt_step` (FP32 master-weight optimizer step + in-place gradient/accum zeroing via `.assign()`), decorated with `@Context(TRAINING=1)`.
+- **Rule 7:** Pre-allocate persistent FP32 `.accum_grads` buffers and cast `logits.float()` before cross-entropy.
 
 ### D. Code Quality & Execution Environment
 - **Rule 8:** Code MUST pass `./lint.sh` (`uv run ruff check --fix .` and `uv run ruff format .`) with zero errors or warnings before committing.
@@ -75,15 +75,16 @@ When instructed to optimize training throughput and overcome memory bandwidth st
 
 ---
 
-## 5. 125M Model Parameter Presets
+## 5. Model Parameter Presets (Parameter-Matched SwiGLU)
 
-| Hyperparameter | 15M Prototype | 125M Production Target | Alignment |
-| :--- | :--- | :--- | :--- |
-| **`D_MODEL`** | 288 | **768** | Divisible by 128 |
-| **`N_LAYERS`** | 6 | **12** | - |
-| **`N_HEADS`** | 6 | **12** | $d_{head} = 64$ (Divisible by 64) |
-| **`D_FF`** | 1152 | **3072** | Divisible by 128 |
-| **`VOCAB_SIZE`** | 13,970 | **14,080** (padded) | Divisible by 128 |
+| Hyperparameter | 15M Prototype | 28M Medium | 125M Production Target | Alignment |
+| :--- | :--- | :--- | :--- | :--- |
+| **`D_MODEL`** | 288 | 512 | **768** | Divisible by 32/128 |
+| **`N_LAYERS`** | 6 | 6 | **12** | - |
+| **`N_HEADS`** | 6 | 8 | **12** | $d_{head} = 48 / 64$ |
+| **`D_FF` (SwiGLU)** | 768 | 1408 | **2048** | Divisible by 128 |
+| **`D_FF` (GELU)** | 1152 | 2048 | **3072** | Divisible by 128 |
+| **`VOCAB_SIZE`** | 13,970 | 14,080 | **14,080** (padded) | Divisible by 128 |
 
 ---
 

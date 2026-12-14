@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "src"
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 from src.chat_engine import GPTEngineManager, TelemetryMetrics
+from src.config import DATASET_REGISTRY
 
 
 def create_params_table(manager: GPTEngineManager) -> Table:
@@ -391,6 +392,14 @@ class TinyChatApp(App):
                     results = self.manager.run_benchmark(num_tokens=100)
                     self.call_from_thread(self._on_benchmark_complete, results)
 
+                elif action == "pop":
+                    success = self.manager.pop_last_turn()
+                    self.call_from_thread(self._on_pop_finished, success)
+
+                elif action == "retry":
+                    prompt_to_retry = self.manager.retry_last_turn()
+                    self.call_from_thread(self._on_retry_ready, prompt_to_retry)
+
             except Exception as e:
                 if action == "init_model":
                     self.call_from_thread(self._on_model_loaded_error, str(e))
@@ -550,33 +559,13 @@ class TinyChatApp(App):
                 chat_view.mount(SystemNotice(f"⚙️ **System Prompt Updated:** `{arg}` (Context reset)"))
 
         elif cmd in ["/pop", "/undo"]:
-            success = self.manager.pop_last_turn()
-            if success:
-                user_msgs = list(chat_view.query(UserMessage))
-                asst_msgs = list(chat_view.query(AssistantMessage))
-                if asst_msgs:
-                    asst_msgs[-1].remove()
-                if user_msgs:
-                    user_msgs[-1].remove()
-                chat_view.mount(SystemNotice("↩️ **Popped last turn.** KV cache position rewound."))
-                self.update_telemetry()
-            else:
-                chat_view.mount(SystemNotice("⚠️ Conversation history is empty. Nothing to pop."))
+            self.work_queue.put(("pop", None))
 
         elif cmd in ["/context", "/kv"]:
             chat_view.mount(SystemNotice(create_context_table(self.manager)))
 
         elif cmd in ["/retry", "/regen"]:
-            prompt_to_retry = self.manager.retry_last_turn()
-            if prompt_to_retry:
-                asst_msgs = list(chat_view.query(AssistantMessage))
-                if asst_msgs:
-                    asst_msgs[-1].remove()
-                chat_view.mount(SystemNotice(f'🔄 **Retrying generation for prompt:** "{prompt_to_retry}"'))
-                self.update_telemetry()
-                self.run_generation(prompt_to_retry, is_retry=True)
-            else:
-                chat_view.mount(SystemNotice("⚠️ No previous user prompt found to retry."))
+            self.work_queue.put(("retry", None))
 
         # -------------------------------------------------------------
         # Group 3: File & System I/O
@@ -705,6 +694,34 @@ class TinyChatApp(App):
 
         chat_view.scroll_end(animate=False)
 
+    def _on_pop_finished(self, success: bool) -> None:
+        chat_view = self.query_one("#chat-view")
+        if success:
+            user_msgs = list(chat_view.query(UserMessage))
+            asst_msgs = list(chat_view.query(AssistantMessage))
+            if asst_msgs:
+                asst_msgs[-1].remove()
+            if user_msgs:
+                user_msgs[-1].remove()
+            chat_view.mount(SystemNotice("↩️ **Popped last turn.** KV cache position rewound."))
+            self.update_telemetry()
+        else:
+            chat_view.mount(SystemNotice("⚠️ Conversation history is empty. Nothing to pop."))
+        chat_view.scroll_end(animate=False)
+
+    def _on_retry_ready(self, prompt_to_retry: str | None) -> None:
+        chat_view = self.query_one("#chat-view")
+        if prompt_to_retry:
+            asst_msgs = list(chat_view.query(AssistantMessage))
+            if asst_msgs:
+                asst_msgs[-1].remove()
+            chat_view.mount(SystemNotice(f'🔄 **Retrying generation for prompt:** "{prompt_to_retry}"'))
+            self.update_telemetry()
+            self.run_generation(prompt_to_retry, is_retry=True)
+        else:
+            chat_view.mount(SystemNotice("⚠️ No previous user prompt found to retry."))
+            chat_view.scroll_end(animate=False)
+
     def _on_benchmark_complete(self, res: dict) -> None:
         """UI callback for benchmark results."""
         chat_view = self.query_one("#chat-view")
@@ -744,8 +761,8 @@ class TinyChatApp(App):
 
 def main():
     parser = argparse.ArgumentParser(description="TinyGrad Textual Interactive TUI Chat")
-    parser.add_argument("--dataset", type=str, choices=["tinystories", "fineweb"], default="tinystories")
-    parser.add_argument("--model-size", choices=["15M", "125M"], default="125M")
+    parser.add_argument("--dataset", type=str, default="tinystories", help=f"Dataset alias ({', '.join(sorted(set(DATASET_REGISTRY)))})")
+    parser.add_argument("--model-size", choices=["15M", "28M", "125M"], default="125M")
     parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--checkpoint-dir", type=str, default="checkpoints")
     parser.add_argument("--no-jit", action="store_true", default=False)

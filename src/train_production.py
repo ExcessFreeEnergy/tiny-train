@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """
-train_production.py - Production Training Engine for 15M & 125M Parameter Transformer Models.
-Features Ultra-Fast BEAM Compilation (< 40s) with Single-Step @TinyJit Scoping & Live MFU % Telemetry.
+train_production.py - Mixed-Precision Production Training Engine for 15M / 28M / 125M Transformers.
+Features:
+  - True split-@TinyJit gradient accumulation over all micro-batches
+  - FP32 master weights, FP32 moments, FP32 cross-entropy, and global gradient norm clipping
+  - Multi-phase curriculum progression with clean JIT re-warmup across phase boundaries
+  - Zero-corruption JIT warmup & deferred host-device synchronization
 """
 
 # ruff: noqa: E402
+
+from __future__ import annotations
 
 import argparse
 import datetime
@@ -14,603 +20,714 @@ import os
 import re
 import sys
 import time
+from typing import Any
 
-# Ensure sys.stdout is unbuffered / line-buffered for real-time log streaming
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
 
-# Add paths immediately
 sys.setrecursionlimit(50000)
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
+from src.config import (
+    CurriculumPhase,
+    ModelConfig,
+    compute_transformer_flops,
+    configure_tinygrad_env,
+    get_project_root,
+    load_json_config,
+    load_vocab_map,
+    resolve_data_dir,
+)
 
-def load_config(config_path: str | None = None) -> dict:
-    candidates = []
-    if config_path:
-        candidates.append(config_path)
-    candidates.extend(["conf/best_config.json", "conf/config.json", "best_config.json", "config.json"])
-    for path in candidates:
-        if path and os.path.exists(path):
-            with open(path) as f:
-                return json.load(f)
-    raise FileNotFoundError("No configuration JSON file found.")
+# Preload tinygrad env vars before importing tinygrad
+_preload_cfg: dict[str, Any] = {}
+for _i, _arg in enumerate(sys.argv):
+    if _arg == "--config" and _i + 1 < len(sys.argv):
+        _preload_cfg = load_json_config(sys.argv[_i + 1])
+        break
+if not _preload_cfg:
+    _preload_cfg = load_json_config()
 
-
-# Set up optimization environment variables BEFORE tinygrad import
-_preload_config = {}
-try:
-    _preload_config = load_config()
-except Exception:
-    pass
-
-if "HK_FLASH_ATTENTION" not in os.environ:
-    os.environ["HK_FLASH_ATTENTION"] = "1"
-os.environ["ALLOW_TF32"] = os.environ.get("ALLOW_TF32", str(_preload_config.get("ALLOW_TF32", "1")))
-os.environ["TINYCACHE"] = os.environ.get("TINYCACHE", "1")
-os.environ["HCQ"] = os.environ.get("HCQ", "0")
-os.environ["HCQ_TIMEOUT"] = os.environ.get("HCQ_TIMEOUT", "120000")
-os.environ["TC"] = "1"
-os.environ["TENSOR_CORES"] = "1"
-os.environ["BEAM"] = os.environ.get("BEAM", str(_preload_config.get("BEAM", "2")))
+configure_tinygrad_env(_preload_cfg)
 
 import numpy as np
-from tinygrad import Tensor, TinyJit, dtypes
+from tinygrad import Context, Tensor, TinyJit, dtypes
 from tinygrad.device import Device
-from tinygrad.nn.optim import AdamW, OptimizerGroup
-from tinygrad.nn.state import get_parameters, get_state_dict, load_state_dict, safe_load, safe_save
+from tinygrad.helpers import DEFAULT_FLOAT
+from tinygrad.nn.state import load_state_dict, safe_load, safe_save
 
-from model import GPT
-
-
-def get_layer_depth(param_name: str, n_layers: int) -> int:
-    if param_name.startswith("wte") or param_name.startswith("wpe") or param_name.startswith("emb"):
-        return 0
-    match = re.match(r"^h\.(\d+)\.", param_name)
-    if match:
-        return int(match.group(1)) + 1
-    if param_name.startswith("rms_f") or param_name.startswith("head") or param_name.startswith("lm_head"):
-        return n_layers + 1
-    return n_layers + 1
+from src.model import GPT
+from src.optim import MixedPrecisionAdamW
 
 
-def build_optimizer(model: GPT, max_lr: float, weight_decay: float, use_llrd: bool, llrd_decay: float):
-    state_dict = get_state_dict(model)
-    n_layers = len(model.h)
-    total_layers = n_layers + 1
+class BatchSampler:
+    """Deterministic block-shuffled memmap batch sampler covering all tokens without skipping."""
 
-    if not use_llrd:
-        params = get_parameters(model)
-        decay_params = [p for p in params if len(p.shape) >= 2]
-        nodecay_params = [p for p in params if len(p.shape) < 2]
-        opt_decay = AdamW(decay_params, lr=max_lr, weight_decay=weight_decay)
-        opt_nodecay = AdamW(nodecay_params, lr=max_lr, weight_decay=0.0)
-        setattr(opt_decay, "llrd_scale", 1.0)
-        setattr(opt_nodecay, "llrd_scale", 1.0)
-        return OptimizerGroup(opt_decay, opt_nodecay), {"active": False, "gamma": llrd_decay, "layer_lrs": {}}
+    def __init__(self, data: np.ndarray, seq_len: int, seed: int = 42):
+        self.data = data
+        self.seq_len = seq_len
+        self.seed = seed
+        self.epoch = 0
+        self.cursor = 0
+        self.num_blocks = max(0, (len(data) - 1) // seq_len)
+        self.order = self._make_order(self.epoch)
 
-    layer_groups: dict[int, list[tuple[str, Tensor]]] = {d: [] for d in range(total_layers + 1)}
-    for name, p in state_dict.items():
-        if not p.is_param:
-            continue
-        d = get_layer_depth(name, n_layers)
-        layer_groups[d].append((name, p))
+    def _make_order(self, epoch: int) -> np.ndarray:
+        if self.num_blocks <= 0:
+            return np.zeros((1,), dtype=np.int64)
+        rng = np.random.default_rng(self.seed + epoch)
+        return rng.permutation(self.num_blocks)
 
-    opts = []
-    layer_lrs = {}
-    for d in range(total_layers + 1):
-        group = layer_groups[d]
-        if not group:
-            continue
-        scale = llrd_decay ** (total_layers - d)
-        layer_lrs[d] = scale
+    def next_batch(self, batch_size: int) -> tuple[np.ndarray, np.ndarray]:
+        if self.num_blocks <= 0:
+            # Tiny synthetic fallback if dataset is shorter than seq_len + 1
+            reps = (self.seq_len + 1 + max(1, len(self.data) - 1)) // max(1, len(self.data))
+            tiled = np.tile(self.data, max(2, reps))[: self.seq_len + 1].astype(np.int32)
+            x = np.broadcast_to(tiled[:-1], (batch_size, self.seq_len)).copy()
+            y = np.broadcast_to(tiled[1:], (batch_size, self.seq_len)).copy()
+            return x, y
 
-        decay_p = [p for name, p in group if len(p.shape) >= 2]
-        nodecay_p = [p for name, p in group if len(p.shape) < 2]
-
-        if decay_p:
-            opt_d = AdamW(decay_p, lr=max_lr, weight_decay=weight_decay)
-            setattr(opt_d, "llrd_scale", scale)
-            opts.append(opt_d)
-        if nodecay_p:
-            opt_nd = AdamW(nodecay_p, lr=max_lr, weight_decay=0.0)
-            setattr(opt_nd, "llrd_scale", scale)
-            opts.append(opt_nd)
-
-    optimizer = OptimizerGroup(*opts)
-    info = {
-        "active": True,
-        "gamma": llrd_decay,
-        "total_layers": total_layers,
-        "layer_lrs": layer_lrs,
-    }
-    return optimizer, info
+        x_out = np.empty((batch_size, self.seq_len), dtype=np.int32)
+        y_out = np.empty((batch_size, self.seq_len), dtype=np.int32)
+        for i in range(batch_size):
+            if self.cursor >= self.num_blocks:
+                self.epoch += 1
+                self.order = self._make_order(self.epoch)
+                self.cursor = 0
+            start = int(self.order[self.cursor]) * self.seq_len
+            self.cursor += 1
+            chunk = self.data[start : start + self.seq_len + 1].astype(np.int32)
+            x_out[i] = chunk[:-1]
+            y_out[i] = chunk[1:]
+        return x_out, y_out
 
 
-
-
-def save_checkpoint(model: GPT, optimizer: OptimizerGroup, step: int, ckpt_path: str):
-    state = get_state_dict(model)
-    param_to_key = {id(p): k for k, p in state.items()}
-
-    if len(optimizer.optimizers) > 0:
-        first_opt = optimizer.optimizers[0]
-        state["opt.decay.b1_t"] = first_opt.b1_t
-        state["opt.decay.b2_t"] = first_opt.b2_t
-        state["opt.nodecay.b1_t"] = first_opt.b1_t
-        state["opt.nodecay.b2_t"] = first_opt.b2_t
-
-    for opt in optimizer.optimizers:
-        for i, p in enumerate(opt.params):
-            param_key = param_to_key.get(id(p))
-            if param_key:
-                state[f"opt.m.{param_key}"] = opt.m[i]
-                state[f"opt.v.{param_key}"] = opt.v[i]
-
-    state["global_step"] = Tensor([step], dtype=dtypes.int32)
-
-    Tensor.realize(*state.values())
-    Device[Device.DEFAULT].synchronize()
-
-    safe_save(state, ckpt_path)
-    print(f"💾 Checkpoint saved to '{ckpt_path}' (including optimizer state)", flush=True)
-
-
-def load_checkpoint(model: GPT, optimizer: OptimizerGroup, ckpt_path: str) -> int:
-    state = safe_load(ckpt_path)
-    load_state_dict(model, state)
-
-    resumed_step = 0
-    if "global_step" in state:
-        resumed_step = int(state["global_step"].cast(dtypes.int32).to(Device.DEFAULT).item())
-
-    if "opt.decay.b1_t" in state:
-        for opt in optimizer.optimizers:
-            opt.b1_t.assign(state["opt.decay.b1_t"].cast(opt.b1_t.dtype).to(opt.b1_t.device))
-    if "opt.decay.b2_t" in state:
-        for opt in optimizer.optimizers:
-            opt.b2_t.assign(state["opt.decay.b2_t"].cast(opt.b2_t.dtype).to(opt.b2_t.device))
-
-    model_state = get_state_dict(model)
-    param_to_key = {id(p): k for k, p in model_state.items()}
-
-    restored_buffers = 0
-    for opt in optimizer.optimizers:
-        for i, p in enumerate(opt.params):
-            param_key = param_to_key.get(id(p))
-            if param_key:
-                m_key = f"opt.m.{param_key}"
-                v_key = f"opt.v.{param_key}"
-                if m_key in state and v_key in state:
-                    opt.m[i].assign(state[m_key].cast(opt.m[i].dtype).to(opt.m[i].device))
-                    opt.v[i].assign(state[v_key].cast(opt.v[i].dtype).to(opt.v[i].device))
-                    restored_buffers += 1
-
-    if restored_buffers > 0:
-        print(f"✅ Restored optimizer momentum & variance buffers ({restored_buffers} tensors)", flush=True)
-    else:
-        print("⚠️ Checkpoint lacks optimizer state. Momentum buffers will start from zero.", flush=True)
-
-    return resumed_step
-
-
-def get_lr_schedule(it: int, max_iters: int, warmup_iters: int, max_lr: float, min_lr: float) -> float:
-    if warmup_iters <= 0 or max_iters <= warmup_iters:
+def get_lr_schedule(step: int, total_steps: int, warmup_steps: int, max_lr: float, min_lr: float) -> float:
+    """Cosine decay with linear warmup (1-indexed step in [1, total_steps])."""
+    if total_steps <= 1:
         return max_lr
-    if it < warmup_iters:
-        return max_lr * (it + 1) / warmup_iters
-    if it > max_iters:
+    if warmup_steps > 0 and step <= warmup_steps:
+        return max_lr * step / warmup_steps
+    if step >= total_steps:
         return min_lr
-    decay_ratio = (it - warmup_iters) / (max_iters - warmup_iters)
+    denom = max(1, total_steps - max(0, warmup_steps))
+    decay_ratio = (step - max(0, warmup_steps)) / denom
     coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
     return min_lr + coeff * (max_lr - min_lr)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Main Production Transformer Trainer")
-    parser.add_argument("--model-size", choices=["15M", "28M", "125M"], default="125M", help="Target model parameter scale")
-    parser.add_argument("--total-steps", type=int, default=500, help="Total training steps")
-    parser.add_argument("--checkpoint-dir", type=str, default="checkpoints", help="Directory to save model checkpoints")
-    parser.add_argument("--eval-interval", type=int, default=50, help="Steps between validation evaluations")
-    parser.add_argument(
-        "--val-steps", "--eval-steps", type=int, default=None, help="Number of micro-batches to evaluate during validation (default: from config or 32)"
-    )
-    parser.add_argument("--patience", type=int, default=None, help="Patience for early stopping (consecutive evaluations without improvement, 0 to disable)")
-    parser.add_argument("--config", type=str, default=None, help="Path to configuration file")
-    parser.add_argument("--curriculum", type=str, default=None, help="Path to curriculum JSON configuration file")
-    parser.add_argument("--dataset", type=str, default=None, help="Dataset to train on (e.g. fineweb-edu, json-pretrain, synth-apigen, hermes-fc, router-blend)")
-    parser.add_argument("--data-dir", type=str, default=None, help="Explicit data directory path override containing train_trimmed.bin and vocab_map.json")
-    parser.add_argument("--disable-debug", "--no-debug", action="store_true", default=False, help="Disable debug print logging")
-    parser.add_argument("--debug-level", "--debug", type=int, default=None, help="Set debug logging level")
-    parser.add_argument("--resume", action="store_true", default=False, help="Resume training from latest checkpoint in checkpoint-dir")
-    parser.add_argument("--resume-path", type=str, default=None, help="Explicit path to checkpoint file to resume from")
-    parser.add_argument("--init-weights-path", "--init-weights", type=str, default=None, help="Explicit path to initialize model weights from (resets step counter to 1 for new phase training)")
-    parser.add_argument("--learning-rate", "--lr", type=float, default=None, help="Override peak learning rate")
-    parser.add_argument("--warmup-steps", type=int, default=None, help="Override linear warmup step count (e.g. 50-100 for annealing)")
-    parser.add_argument("--use-llrd", action="store_true", default=None, help="Enable Layer-wise Learning Rate Decay (LLRD)")
-    parser.add_argument("--no-llrd", action="store_false", dest="use_llrd", help="Disable Layer-wise Learning Rate Decay (LLRD)")
-    parser.add_argument("--llrd-decay", "--llrd-gamma", type=float, default=None, help="LLRD decay factor gamma (default: 0.9 or from config)")
-    args = parser.parse_args()
-
-    disable_debug = args.disable_debug or args.debug_level == 0 or os.environ.get("DEBUG") == "0"
-    if disable_debug:
-        os.environ["DEBUG"] = "0"
-
-    config = load_config(args.config)
-
-    # Curriculum Configuration Auto-loading
-    curriculum_path = args.curriculum
-    if not curriculum_path:
-        default_curr = f"conf/curriculum_{args.model_size}.json"
-        if os.path.exists(default_curr):
-            curriculum_path = default_curr
-
-    curriculum_data = None
-    if curriculum_path and os.path.exists(curriculum_path):
-        with open(curriculum_path) as cf:
-            curriculum_data = json.load(cf)
-        print(f"📜 Loaded curriculum configuration: '{curriculum_path}'", flush=True)
-
-    if curriculum_data:
-        for k, v in curriculum_data.items():
-            if k != "phases":
-                config[k.upper()] = v
-        if "phases" in curriculum_data and len(curriculum_data["phases"]) > 0:
-            # Default active phase settings to Phase 1 initially or calculated total steps
-            p1 = curriculum_data["phases"][0]
-            config["MICRO_BATCH_SIZE"] = p1.get("micro_batch_size", config.get("MICRO_BATCH_SIZE", 16))
-            config["GRAD_ACCUMULATION_STEPS"] = p1.get("grad_accumulation_steps", config.get("GRAD_ACCUMULATION_STEPS", 64))
-            config["SEQUENCE_LENGTH"] = p1.get("sequence_length", config.get("SEQUENCE_LENGTH", 512))
-            total_curr_steps = sum(p.get("steps", 0) for p in curriculum_data["phases"])
-            if total_curr_steps > 0 and args.total_steps == 500: # 500 is default parser value
-                args.total_steps = total_curr_steps
-
-    if args.use_llrd is not None:
-        use_llrd = args.use_llrd
-    else:
-        use_llrd = bool(config.get("USE_LLRD", 0))
-
-    llrd_decay = float(args.llrd_decay) if args.llrd_decay is not None else float(config.get("LLRD_DECAY", config.get("LLRD_GAMMA", 0.9)))
-
-    dataset_name = (args.dataset or config.get("DATASET", "tinystories")).lower()
-    patience = int(args.patience) if args.patience is not None else int(config.get("PATIENCE", 10))
-    val_steps = int(args.val_steps) if args.val_steps is not None else int(config.get("VAL_STEPS", 32))
-
-    beam_val = str(config.get("BEAM", 2))
-    os.environ["BEAM"] = os.environ.get("BEAM", beam_val)
-
-    default_float_str = str(config.get("DEFAULT_FLOAT", "BFLOAT16")).upper()
-    if default_float_str == "HALF":
-        dtypes.default_float = dtypes.half
-        loss_scale = 1.0
-    elif default_float_str == "BFLOAT16":
-        dtypes.default_float = dtypes.bfloat16
-        loss_scale = 1.0
-    else:
-        dtypes.default_float = dtypes.float
-        loss_scale = 1.0
-
-    micro_batch_size = int(config.get("MICRO_BATCH_SIZE", config.get("BATCH_SIZE", 16)))
-    grad_accum_steps = int(config.get("GRAD_ACCUMULATION_STEPS", 4))
-    eff_batch_size = micro_batch_size * grad_accum_steps
-    seq_len = int(config.get("SEQUENCE_LENGTH", 256))
-    max_lr = float(args.learning_rate) if args.learning_rate is not None else float(config.get("LEARNING_RATE", 4e-4))
-    min_lr = max_lr * 0.1
-    if args.warmup_steps is not None:
-        warmup_iters = args.warmup_steps
-    else:
-        warmup_iters = max(10, int(args.total_steps * 0.05))
-
-    # Determine Dataset Paths
-    if args.data_dir:
-        data_dir = args.data_dir
-    elif dataset_name in ["json-pretrain", "json_pretrain"]:
-        data_dir = "data/JSONPretrain"
-    elif dataset_name in ["synth-apigen", "synth_apigen"]:
-        data_dir = "data/SynthAPIGen"
-    elif dataset_name in ["hermes-fc", "hermes_fc", "hermes"]:
-        data_dir = "data/HermesFunctionCalling"
-    elif dataset_name in ["router-blend", "router_blend", "router"]:
-        data_dir = "data/RouterBlend"
-    elif dataset_name in ["bookcorpus-fineweb-edu", "blend", "bookcorpus_fineweb_edu"]:
-        data_dir = "data/BookCorpusFineWebEdu"
-    elif dataset_name in ["bookcorpus", "book_corpus"]:
-        data_dir = "data/BookCorpus"
-    elif dataset_name in ["cosmopedia-v2", "cosmopedia_v2", "cosmopedia"]:
-        data_dir = "data/CosmopediaV2"
-    elif dataset_name in ["fineweb-edu", "fineweb_edu"]:
-        data_dir = "data/FineWebEdu"
-    elif dataset_name == "fineweb":
-        data_dir = "data/FineWeb"
-    else:
-        data_dir = "data/TinyStories"
-
+def load_dataset_split(
+    dataset_name: str,
+    data_dir_override: str | None,
+    fallback_vocab_size: int,
+) -> tuple[np.ndarray, np.ndarray, int, str]:
+    data_dir = resolve_data_dir(dataset_name, data_dir_override)
     train_bin = os.path.join(data_dir, "train_trimmed.bin")
-    valid_bin = os.path.join(data_dir, "valid_trimmed.bin")
     if not os.path.exists(train_bin):
         train_bin = os.path.join(data_dir, "train.bin")
+
+    valid_bin = os.path.join(data_dir, "valid_trimmed.bin")
     if not os.path.exists(valid_bin):
         valid_bin = os.path.join(data_dir, "valid.bin")
 
-    # Load Vocab Map if available in dataset directory
-    vocab_map_path = os.path.join(data_dir, "vocab_map.json")
-    dataset_vocab_size = int(config.get("VOCAB_SIZE", 13970))
-    if os.path.exists(vocab_map_path):
-        try:
-            with open(vocab_map_path) as vf:
-                vdata = json.load(vf)
-                dataset_vocab_size = vdata.get("active_vocab_size", vdata.get("trimmed_vocab_size", vdata.get("vocab_size", dataset_vocab_size)))
-        except Exception:
-            pass
-
-    # Model Presets
-    if args.model_size == "125M":
-        vocab_size = dataset_vocab_size
-        d_model = 768
-        n_layers = 12
-        n_heads = 12
-        d_ff = 3072
-    elif args.model_size == "28M":
-        vocab_size = dataset_vocab_size
-        d_model = 512
-        n_layers = 6
-        n_heads = 8
-        d_ff = 2048
-    else:
-        vocab_size = dataset_vocab_size
-        d_model = 288
-        n_layers = 6
-        n_heads = 6
-        d_ff = 1152
-
-    use_swiglu = bool(config.get("USE_SWIGLU", 1))
-    use_rope = bool(config.get("USE_ROPE", 1))
-    use_flash_attn = bool(int(os.environ.get("HK_FLASH_ATTENTION", config.get("HK_FLASH_ATTENTION", 1))))
-    pad_vocab_mult = int(config.get("PAD_VOCAB_MULTIPLE", 1))
-    pad_vocab_p2 = bool(config.get("PAD_VOCAB_POWER_OF_2", 1))
-    use_jit = bool(config.get("JIT", 1))
+    _, _, active_vocab = load_vocab_map(dataset_name, data_dir=data_dir)
+    vocab_size = active_vocab if active_vocab is not None else fallback_vocab_size
 
     if os.path.exists(train_bin):
         print(f"📦 Loading training dataset ({dataset_name}): '{train_bin}'", flush=True)
         train_data = np.memmap(train_bin, dtype=np.uint16, mode="r")
     else:
-        print(f"⚠️ Training binary dataset '{train_bin}' not found. Using synthetic random buffer...", flush=True)
-        train_data = np.random.randint(0, vocab_size, size=(10000000,), dtype=np.uint16)
+        print(f"⚠️ Training binary '{train_bin}' not found. Using deterministic synthetic tokens...", flush=True)
+        rng = np.random.default_rng(12345)
+        train_data = rng.integers(0, vocab_size, size=(2_000_000,), dtype=np.uint16)
 
     if os.path.exists(valid_bin):
         valid_data = np.memmap(valid_bin, dtype=np.uint16, mode="r")
     else:
         valid_data = train_data
 
-    Tensor.training = True
-    model = GPT(
-        vocab_size=vocab_size,
-        d_model=d_model,
-        n_layers=n_layers,
-        n_heads=n_heads,
-        d_ff=d_ff,
-        max_len=max(seq_len, 512),
+    return train_data, valid_data, vocab_size, data_dir
+
+
+def build_curriculum_phases(args: argparse.Namespace, config: dict[str, Any]) -> tuple[list[CurriculumPhase], dict[str, Any]]:
+    curriculum_data = None
+    if not args.no_curriculum:
+        curr_path = args.curriculum
+        if not curr_path:
+            candidate = os.path.join(get_project_root(), f"conf/curriculum_{args.model_size}.json")
+            if os.path.exists(candidate):
+                curr_path = candidate
+        if curr_path and os.path.exists(curr_path):
+            with open(curr_path) as f:
+                curriculum_data = json.load(f)
+            print(f"📜 Loaded curriculum configuration: '{curr_path}'", flush=True)
+
+    merged = dict(config)
+    if curriculum_data:
+        for k, v in curriculum_data.items():
+            if k != "phases":
+                merged[k.upper()] = v
+
+    raw_phases = curriculum_data.get("phases", []) if curriculum_data else []
+    default_mb = args.micro_batch_size or int(merged.get("MICRO_BATCH_SIZE", merged.get("BATCH_SIZE", 16)))
+    default_ga = args.grad_accum_steps or int(merged.get("GRAD_ACCUMULATION_STEPS", 4))
+    default_seq = args.seq_len or int(merged.get("SEQUENCE_LENGTH", 256))
+    default_ds = args.dataset or str(merged.get("DATASET", "tinystories"))
+    default_lr = args.learning_rate if args.learning_rate is not None else float(merged.get("PEAK_LEARNING_RATE", merged.get("LEARNING_RATE", 3e-4)))
+
+    phases: list[CurriculumPhase] = []
+    if raw_phases:
+        for idx, p in enumerate(raw_phases):
+            p_steps = int(p.get("steps", 500))
+            phases.append(
+                CurriculumPhase(
+                    phase=int(p.get("phase", idx + 1)),
+                    name=str(p.get("name", f"Phase {idx + 1}")),
+                    steps=p_steps,
+                    sequence_length=args.seq_len or int(p.get("sequence_length", default_seq)),
+                    micro_batch_size=args.micro_batch_size or int(p.get("micro_batch_size", default_mb)),
+                    grad_accumulation_steps=args.grad_accum_steps or int(p.get("grad_accumulation_steps", default_ga)),
+                    dataset=args.dataset or p.get("dataset", default_ds),
+                    data_dir=args.data_dir or p.get("data_dir"),
+                    learning_rate=args.learning_rate if args.learning_rate is not None else p.get("learning_rate", default_lr),
+                    warmup_steps=args.warmup_steps if args.warmup_steps is not None else p.get("warmup_steps"),
+                )
+            )
+        if args.total_steps is not None:
+            # Cap or trim phases proportionally to match explicit --total-steps
+            remaining = args.total_steps
+            capped: list[CurriculumPhase] = []
+            for p in phases:
+                if remaining <= 0:
+                    break
+                take = min(p.steps, remaining)
+                p.steps = take
+                capped.append(p)
+                remaining -= take
+            if remaining > 0 and capped:
+                capped[-1].steps += remaining
+            phases = capped
+    else:
+        steps = args.total_steps if args.total_steps is not None else int(merged.get("NUM_STEPS", 500))
+        phases.append(
+            CurriculumPhase(
+                phase=1,
+                name="Single Phase",
+                steps=steps,
+                sequence_length=default_seq,
+                micro_batch_size=default_mb,
+                grad_accumulation_steps=default_ga,
+                dataset=default_ds,
+                data_dir=args.data_dir,
+                learning_rate=default_lr,
+                warmup_steps=args.warmup_steps,
+            )
+        )
+
+    return phases, merged
+
+
+def save_checkpoint(model: GPT, optimizer: MixedPrecisionAdamW, step: int, phase_num: int, dataset_name: str, ckpt_path: str) -> None:
+    state: dict[str, Tensor] = {}
+    state.update(model.weight_state_dict())
+    state.update(optimizer.state_dict())
+    state["global_step"] = Tensor([step], dtype=dtypes.int32, device="CPU")
+
+    Tensor.realize(*state.values())
+    Device[optimizer.device].synchronize()
+
+    meta = model.config.to_metadata(step=step, phase=phase_num, dataset=dataset_name)
+    safe_save(state, ckpt_path, metadata=meta)
+    print(f"💾 Checkpoint saved to '{ckpt_path}' (step {step})", flush=True)
+
+
+def load_checkpoint(model: GPT, optimizer: MixedPrecisionAdamW, ckpt_path: str) -> int:
+    state = safe_load(ckpt_path)
+    model_keys = set(model.weight_state_dict().keys())
+    model_state = {k: v for k, v in state.items() if k in model_keys}
+    load_state_dict(model, model_state, strict=False)
+    Tensor.realize(*model.weight_state_dict().values())
+
+    resumed_step = 0
+    if "global_step" in state:
+        resumed_step = int(state["global_step"].cast(dtypes.int32).to("CPU").item())
+
+    restored_opt = optimizer.load_state_dict(state)
+    if restored_opt > 0:
+        print(f"✅ Restored {restored_opt} optimizer momentum/variance buffer pairs", flush=True)
+    else:
+        print("⚠️ Checkpoint lacks optimizer buffers; moments start from zero.", flush=True)
+    return resumed_step
+
+
+def make_step_functions(model: GPT, optimizer: MixedPrecisionAdamW, grad_accum_steps: int, use_jit: bool):
+    """Build split-@TinyJit step functions and persistent FP32 micro-loss accumulator."""
+    device = optimizer.device
+    step_loss = Tensor.zeros((), dtype=dtypes.float32, device=device).contiguous().is_param_(False).realize()
+
+    def _accum_step(x_m: Tensor, y_m: Tensor) -> Tensor:
+        logits = model(x_m)
+        flat_logits = logits.reshape(-1, logits.shape[-1]).float()
+        loss = flat_logits.sparse_categorical_crossentropy(y_m.flatten()) / grad_accum_steps
+        grads = loss.gradient(*optimizer.params)
+        acc_nodes = optimizer.accumulate_grads(grads)
+        loss_node = step_loss.assign(step_loss + loss.detach())
+        Tensor.realize(*acc_nodes, loss_node)
+        return step_loss
+
+    def _opt_step(lr_tensor: Tensor) -> Tensor:
+        grad_norm, opt_nodes = optimizer.schedule_step(lr_tensor, use_accum=True)
+        zero_loss = step_loss.assign(Tensor.zeros_like(step_loss))
+        Tensor.realize(grad_norm, *opt_nodes, zero_loss)
+        return grad_norm
+
+    def _single_step(x_m: Tensor, y_m: Tensor, lr_tensor: Tensor) -> tuple[Tensor, Tensor]:
+        optimizer.zero_grad()
+        logits = model(x_m)
+        flat_logits = logits.reshape(-1, logits.shape[-1]).float()
+        loss = flat_logits.sparse_categorical_crossentropy(y_m.flatten())
+        grads = loss.gradient(*optimizer.params)
+        grad_norm, opt_nodes = optimizer.schedule_step(lr_tensor, use_accum=False, grads=grads)
+        Tensor.realize(loss, grad_norm, *opt_nodes)
+        return loss, grad_norm
+
+    def _val_step(x_m: Tensor, y_m: Tensor) -> Tensor:
+        logits = model(x_m)
+        flat_logits = logits.reshape(-1, logits.shape[-1]).float()
+        return flat_logits.sparse_categorical_crossentropy(y_m.flatten()).realize()
+
+    if use_jit:
+        accum_fn = TinyJit(Context(TRAINING=1)(_accum_step))
+        opt_fn = TinyJit(Context(TRAINING=1)(_opt_step))
+        single_fn = TinyJit(Context(TRAINING=1)(_single_step))
+        val_fn = TinyJit(Context(TRAINING=0)(_val_step))
+    else:
+        accum_fn = Context(TRAINING=1)(_accum_step)
+        opt_fn = Context(TRAINING=1)(_opt_step)
+        single_fn = Context(TRAINING=1)(_single_step)
+        val_fn = Context(TRAINING=0)(_val_step)
+
+    return accum_fn, opt_fn, single_fn, val_fn, step_loss
+
+
+def warmup_and_restore(
+    model: GPT,
+    optimizer: MixedPrecisionAdamW,
+    train_sampler: BatchSampler,
+    val_sampler: BatchSampler,
+    micro_batch_size: int,
+    grad_accum_steps: int,
+    max_lr: float,
+    accum_fn,
+    opt_fn,
+    single_fn,
+    val_fn,
+    step_loss: Tensor,
+    resumed_opt_snapshot: dict[str, Tensor] | None = None,
+) -> float:
+    """Compile JIT graphs on 2 warmup steps, then restore exact initial weights & optimizer state."""
+    device = optimizer.device
+    weight_dict = model.weight_state_dict()
+    orig_weights = {k: v.to("CPU").clone().realize() for k, v in weight_dict.items()}
+    if resumed_opt_snapshot is None:
+        orig_opt = None
+    else:
+        orig_opt = resumed_opt_snapshot
+
+    w_start = time.time()
+    for _ in range(2):
+        w_lr = Tensor([max_lr], dtype=dtypes.float32, device=device).realize()
+        if grad_accum_steps > 1:
+            for _ in range(grad_accum_steps):
+                xb, yb = train_sampler.next_batch(micro_batch_size)
+                accum_fn(Tensor(xb, device=device), Tensor(yb, device=device))
+            loss_val = float(step_loss.item())
+            _ = opt_fn(w_lr)
+        else:
+            xb, yb = train_sampler.next_batch(micro_batch_size)
+            w_loss, _ = single_fn(Tensor(xb, device=device), Tensor(yb, device=device), w_lr)
+            loss_val = float(w_loss.item())
+
+        if math.isnan(loss_val) or math.isinf(loss_val):
+            raise RuntimeError(f"JIT warmup produced invalid loss: {loss_val}")
+
+        vx, vy = val_sampler.next_batch(micro_batch_size)
+        _ = val_fn(Tensor(vx, device=device), Tensor(vy, device=device))
+
+    Device[device].synchronize()
+
+    # Restore exact weights in-place so @TinyJit buffer pointers stay valid
+    restored_weights = [v.assign(orig_weights[k].to(v.device)) for k, v in weight_dict.items()]
+    Tensor.realize(*restored_weights)
+
+    if orig_opt is not None:
+        optimizer.load_state_dict(orig_opt)
+    else:
+        optimizer.reset_state()
+
+    step_loss.assign(Tensor.zeros_like(step_loss)).realize()
+    Device[device].synchronize()
+    del orig_weights
+
+    # Rewind samplers so Step 1 starts at epoch 0 cursor 0
+    train_sampler.epoch = 0
+    train_sampler.cursor = 0
+    train_sampler.order = train_sampler._make_order(0)
+    val_sampler.epoch = 0
+    val_sampler.cursor = 0
+    val_sampler.order = val_sampler._make_order(0)
+
+    elapsed = time.time() - w_start
+    sys.stderr.write(f"[train_production.py] JIT Warmup complete in {elapsed:.2f}s\n")
+    return elapsed
+
+
+def evaluate_validation(val_fn, val_sampler: BatchSampler, micro_batch_size: int, val_steps: int, device: str) -> float:
+    total = 0.0
+    for _ in range(val_steps):
+        xv, yv = val_sampler.next_batch(micro_batch_size)
+        v_loss = val_fn(Tensor(xv, device=device), Tensor(yv, device=device))
+        total += float(v_loss.item())
+    return total / max(1, val_steps)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Mixed-Precision Production Transformer Trainer")
+    parser.add_argument("--model-size", choices=["15M", "28M", "125M"], default="125M", help="Target model parameter scale")
+    parser.add_argument("--total-steps", type=int, default=None, help="Total training steps (overrides curriculum sum if set)")
+    parser.add_argument("--checkpoint-dir", type=str, default=None, help="Directory to save model checkpoints")
+    parser.add_argument("--eval-interval", type=int, default=None, help="Steps between validation evaluations")
+    parser.add_argument("--log-interval", type=int, default=10, help="Steps between training telemetry syncs/logs")
+    parser.add_argument("--val-steps", "--eval-steps", type=int, default=None, help="Validation micro-batches per eval")
+    parser.add_argument("--patience", type=int, default=None, help="Early stopping patience (0 to disable)")
+    parser.add_argument("--config", type=str, default=None, help="Path to JSON configuration file")
+    parser.add_argument("--curriculum", type=str, default=None, help="Path to curriculum JSON file")
+    parser.add_argument("--no-curriculum", action="store_true", default=False, help="Disable curriculum auto-loading")
+    parser.add_argument("--dataset", type=str, default=None, help="Dataset alias (tinystories, fineweb, fineweb-edu, ...)")
+    parser.add_argument("--data-dir", type=str, default=None, help="Explicit data directory override")
+    parser.add_argument("--micro-batch-size", type=int, default=None, help="Override micro-batch size")
+    parser.add_argument("--grad-accum-steps", type=int, default=None, help="Override gradient accumulation steps")
+    parser.add_argument("--seq-len", type=int, default=None, help="Override sequence length")
+    parser.add_argument("--learning-rate", "--lr", type=float, default=None, help="Override peak learning rate")
+    parser.add_argument("--warmup-steps", type=int, default=None, help="Override warmup step count")
+    parser.add_argument("--weight-decay", type=float, default=None, help="Override AdamW weight decay (default 0.1)")
+    parser.add_argument("--clip-norm", type=float, default=None, help="Global gradient norm clip threshold (default 1.0, 0 disables)")
+    parser.add_argument("--use-llrd", action="store_true", default=None, help="Enable Layer-wise Learning Rate Decay (LLRD)")
+    parser.add_argument("--no-llrd", action="store_false", dest="use_llrd", help="Disable LLRD")
+    parser.add_argument("--llrd-decay", "--llrd-gamma", type=float, default=None, help="LLRD decay factor gamma")
+    parser.add_argument("--master-weights", action="store_true", default=None, help="Enable FP32 master weights")
+    parser.add_argument("--no-master-weights", action="store_false", dest="master_weights", help="Disable FP32 master weights")
+    parser.add_argument("--stochastic-round", action="store_true", default=False, help="Use stochastic BF16 rounding when master weights are disabled")
+    parser.add_argument("--resume", action="store_true", default=False, help="Resume from latest checkpoint in checkpoint-dir")
+    parser.add_argument("--resume-path", type=str, default=None, help="Explicit checkpoint path to resume from")
+    parser.add_argument("--init-weights-path", "--init-weights", type=str, default=None, help="Load initial model weights (step counter starts at 1)")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
+    parser.add_argument("--no-save", action="store_true", default=False, help="Skip saving checkpoints (useful for benchmarking)")
+    parser.add_argument("--disable-debug", "--no-debug", action="store_true", default=False, help="Disable verbose step logging")
+    parser.add_argument("--debug-level", "--debug", type=int, default=None, help="Set tinygrad DEBUG level")
+    args = parser.parse_args()
+
+    disable_debug = args.disable_debug or args.debug_level == 0 or os.environ.get("DEBUG") == "0"
+    if args.debug_level is not None:
+        os.environ["DEBUG"] = str(args.debug_level)
+    elif disable_debug:
+        os.environ["DEBUG"] = "0"
+
+    config = load_json_config(args.config)
+    phases, config = build_curriculum_phases(args, config)
+    total_steps = sum(p.steps for p in phases)
+
+    checkpoint_dir = args.checkpoint_dir or str(config.get("CHECKPOINT_DIR", "checkpoints"))
+    eval_interval = args.eval_interval if args.eval_interval is not None else int(config.get("EVAL_INTERVAL", 50))
+    patience = args.patience if args.patience is not None else int(config.get("PATIENCE", 10))
+    val_steps = args.val_steps if args.val_steps is not None else int(config.get("VAL_STEPS", 32))
+    use_llrd = args.use_llrd if args.use_llrd is not None else bool(config.get("USE_LLRD", 0))
+    llrd_decay = args.llrd_decay if args.llrd_decay is not None else float(config.get("LLRD_DECAY", config.get("LLRD_GAMMA", 0.9)))
+    weight_decay = args.weight_decay if args.weight_decay is not None else float(config.get("WEIGHT_DECAY", 0.1))
+    clip_norm = args.clip_norm if args.clip_norm is not None else float(config.get("CLIP_NORM", 1.0))
+    master_weights = args.master_weights if args.master_weights is not None else bool(config.get("MASTER_WEIGHTS", 1))
+    use_jit = bool(config.get("JIT", 1))
+    use_swiglu = bool(config.get("USE_SWIGLU", 1))
+    use_rope = bool(config.get("USE_ROPE", 1))
+    pad_vocab_mult = int(config.get("PAD_VOCAB_MULTIPLE", 128))
+    pad_vocab_p2 = bool(config.get("PAD_VOCAB_POWER_OF_2", 0))
+
+    default_float_str = str(config.get("DEFAULT_FLOAT", "BFLOAT16")).upper()
+    if default_float_str in ("HALF", "FLOAT16"):
+        DEFAULT_FLOAT.value = "half"
+    elif default_float_str == "BFLOAT16":
+        DEFAULT_FLOAT.value = "bfloat16"
+    else:
+        DEFAULT_FLOAT.value = "float"
+
+    # Load initial dataset to get active vocabulary size
+    first_ds = phases[0].dataset or "tinystories"
+    train_data, valid_data, dataset_vocab_size, _ = load_dataset_split(first_ds, phases[0].data_dir, int(config.get("VOCAB_SIZE", 13970)))
+
+    max_seq_len = max(max(p.sequence_length for p in phases), 512)
+    explicit_d_ff = int(config["D_FF"]) if "D_FF" in config and args.no_curriculum and not use_swiglu else None
+    model_cfg = ModelConfig.from_preset(
+        model_size=args.model_size,
+        raw_vocab_size=dataset_vocab_size,
+        max_len=max_seq_len,
         use_swiglu=use_swiglu,
         use_rope=use_rope,
-        flash_attn=use_flash_attn,
+        d_ff=explicit_d_ff,
         pad_vocab_multiple=pad_vocab_mult,
         pad_vocab_power_of_2=pad_vocab_p2,
     )
-    start_time = time.time()
-    start_datetime = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    # Checkpoint Resume Auto-detection
+    model = GPT(model_cfg)
+    params = model.trainable_parameters()
+    for p in params:
+        p.replace(p.contiguous())
+    Tensor.realize(*params)
+    param_count = model.num_params()
+
+    first_lr = phases[0].learning_rate or float(config.get("LEARNING_RATE", 3e-4))
+    optimizer = MixedPrecisionAdamW(
+        model.named_trainable_parameters(),
+        lr=first_lr,
+        b1=0.9,
+        b2=0.95,
+        eps=1e-8,
+        weight_decay=weight_decay,
+        clip_norm=clip_norm,
+        master_weights=master_weights,
+        stochastic_round=args.stochastic_round,
+        use_llrd=use_llrd,
+        llrd_decay=llrd_decay,
+        n_layers=model.n_layers,
+    )
+
+    # Checkpoint resume or weight initialization
     resumed_step = 0
     ckpt_path_to_load = args.resume_path
+    if not ckpt_path_to_load and args.resume and os.path.exists(checkpoint_dir):
+        pattern = re.compile(rf"model_{args.model_size.lower()}_step_(\d+)\.safetensors$")
+        max_step = -1
+        for filename in os.listdir(checkpoint_dir):
+            match = pattern.match(filename)
+            if match and int(match.group(1)) > max_step:
+                max_step = int(match.group(1))
+                ckpt_path_to_load = os.path.join(checkpoint_dir, filename)
 
-    if not ckpt_path_to_load and args.resume:
-        if os.path.exists(args.checkpoint_dir):
-            pattern = re.compile(rf"model_{args.model_size.lower()}_step_(\d+)\.safetensors$")
-            max_step = -1
-            best_ckpt = None
-            for filename in os.listdir(args.checkpoint_dir):
-                match = pattern.match(filename)
-                if match:
-                    s = int(match.group(1))
-                    if s > max_step:
-                        max_step = s
-                        best_ckpt = os.path.join(args.checkpoint_dir, filename)
-            if best_ckpt and max_step > 0:
-                ckpt_path_to_load = best_ckpt
-                resumed_step = max_step
-
-    if ckpt_path_to_load and not os.path.exists(ckpt_path_to_load):
-        raise FileNotFoundError(f"Checkpoint file '{ckpt_path_to_load}' not found.")
-
-    param_count = model.num_params()
-    params = get_parameters(model)
-
-    sys.stderr.write("[train_production.py] Realizing model weights into VRAM...\n")
-    for x in params:
-        x.replace(x.contiguous())
-    Tensor.realize(*params)
-
-    weight_decay = float(config.get("WEIGHT_DECAY", 0.01))
-
-    optimizer, llrd_info = build_optimizer(model, max_lr, weight_decay, use_llrd, llrd_decay)
-
-    # Load initial state dict and optimizer momentum/variance buffers if resuming or initializing weights
+    resumed_opt_snapshot: dict[str, Tensor] | None = None
     if ckpt_path_to_load:
-        print(f"🔄 Resuming training state from checkpoint: '{ckpt_path_to_load}'", flush=True)
+        if not os.path.exists(ckpt_path_to_load):
+            raise FileNotFoundError(f"Checkpoint file '{ckpt_path_to_load}' not found.")
+        print(f"🔄 Resuming training from checkpoint: '{ckpt_path_to_load}'", flush=True)
         loaded_step = load_checkpoint(model, optimizer, ckpt_path_to_load)
         if loaded_step > 0:
             resumed_step = loaded_step
-        elif resumed_step == 0:
+        else:
             match = re.search(r"_step_(\d+)\.safetensors$", ckpt_path_to_load)
             if match:
                 resumed_step = int(match.group(1))
-        print(f"✅ State loaded successfully. Resume starting step {resumed_step + 1}", flush=True)
+        resumed_opt_snapshot = {k: v.to("CPU").clone().realize() for k, v in optimizer.state_dict().items()}
     elif args.init_weights_path:
         if not os.path.exists(args.init_weights_path):
-            raise FileNotFoundError(f"Initial weights checkpoint file '{args.init_weights_path}' not found.")
-        print(f"🌱 Initializing model weights from Phase 1 checkpoint: '{args.init_weights_path}'", flush=True)
+            raise FileNotFoundError(f"Initial weights file '{args.init_weights_path}' not found.")
+        print(f"🌱 Initializing weights from: '{args.init_weights_path}'", flush=True)
         init_state = safe_load(args.init_weights_path)
-        load_state_dict(model, init_state, strict=False)
-        for opt in optimizer.optimizers:
-            for i in range(len(opt.m)):
-                opt.m[i].assign(Tensor.zeros_like(opt.m[i]))
-                opt.v[i].assign(Tensor.zeros_like(opt.v[i]))
-            opt.b1_t.assign(Tensor.ones_like(opt.b1_t))
-            opt.b2_t.assign(Tensor.ones_like(opt.b2_t))
+        model_keys = set(model.weight_state_dict().keys())
+        load_state_dict(model, {k: v for k, v in init_state.items() if k in model_keys}, strict=False)
+        Tensor.realize(*model.weight_state_dict().values())
+        optimizer.reset_state()
         resumed_step = 0
-        print("✅ Phase 1 weights loaded successfully. Reset optimizer AdamW state to zero for Phase 2 training at step 1.", flush=True)
 
     start_step = resumed_step + 1
+    start_time = time.time()
+    start_datetime = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     print("\n=======================================================", flush=True)
-    print(f"🚀 MAIN PRODUCTION TRAINER INITIALIZED ({args.model_size})", flush=True)
-    print(f"Start Time: {start_datetime}", flush=True)
-    if start_step > 1:
-        print(f"Resuming From: Step {start_step} / {args.total_steps} (Checkpoint: {ckpt_path_to_load})", flush=True)
-    print(f"Parameters: {param_count:,} | Padded Vocab: {model.vocab_size}", flush=True)
-    print(f"Micro-Batch: {micro_batch_size} | Grad Accum: {grad_accum_steps} | Effective Batch: {eff_batch_size} | Seq Len: {seq_len}", flush=True)
-    print(f"Precision: {default_float_str} | RoPE: {use_rope} | SwiGLU: {use_swiglu} | BEAM: {os.environ.get('BEAM')}", flush=True)
-    if use_llrd:
-        min_scale = llrd_decay ** (n_layers + 1)
-        print(
-            f"LLRD: ENABLED (gamma={llrd_decay:.3f}) | Depths: 0..{n_layers + 1} | Peak LRs: Embedding={max_lr * min_scale:.3e} -> Head={max_lr:.3e}",
-            flush=True,
-        )
-    else:
-        print("LLRD: DISABLED", flush=True)
+    print(f"🚀 PRODUCTION TRAINER INITIALIZED ({args.model_size})", flush=True)
+    print(f"Start Time: {start_datetime} | Phases: {len(phases)} | Total Steps: {total_steps}", flush=True)
+    print(f"Params: {param_count:,} | d_model={model.d_model} d_ff={model.d_ff} | Vocab: {model.vocab_size} (raw {model.raw_vocab_size})", flush=True)
+    print(
+        f"Precision: {default_float_str} | Master FP32: {master_weights} | SwiGLU: {use_swiglu} | RoPE: {use_rope} | BEAM: {os.environ.get('BEAM', '0')}",
+        flush=True,
+    )
+    print(f"AdamW: wd={weight_decay} clip={clip_norm} LLRD={use_llrd} (gamma={llrd_decay})", flush=True)
     print("=======================================================\n", flush=True)
 
-    flops_per_step = 6.0 * param_count * eff_batch_size * seq_len
+    if not args.no_save:
+        os.makedirs(checkpoint_dir, exist_ok=True)
 
-    def get_batch(data_source: np.ndarray, step_idx: int):
-        d_len = len(data_source)
-        offset = (step_idx * eff_batch_size * seq_len) % (d_len - eff_batch_size * seq_len - 1)
-        chunk = data_source[offset : offset + eff_batch_size * seq_len + 1].astype(np.int32)
-        x_np = chunk[:-1].reshape(eff_batch_size, seq_len)
-        y_np = chunk[1:].reshape(eff_batch_size, seq_len)
-        return x_np, y_np
-
-    # Canonical TinyJit Fused Train Step
-    @TinyJit
-    def train_step(x_m: Tensor, y_m: Tensor, lr_tensor: Tensor) -> Tensor:
-        optimizer.zero_grad()
-        for opt in optimizer.optimizers:
-            opt.lr.assign((lr_tensor * getattr(opt, "llrd_scale", 1.0)).cast(opt.lr.dtype))
-        logits = model.forward(x_m)
-        flat_logits = logits.reshape(-1, logits.shape[-1])
-        flat_y = y_m.flatten()
-        loss = flat_logits.sparse_categorical_crossentropy(flat_y)
-        (loss * loss_scale).backward()
-        return loss.realize(*optimizer.schedule_step())
-
-    @TinyJit
-    def val_step(x_m: Tensor, y_m: Tensor) -> Tensor:
-        logits = model.forward(x_m)
-        flat_logits = logits.reshape(-1, logits.shape[-1])
-        flat_y = y_m.flatten()
-        return flat_logits.sparse_categorical_crossentropy(flat_y).realize()
-
-    # JIT compilation warmup
-    sys.stderr.write("[train_production.py] Running JIT compilation warmup steps...\n")
-    w_start = time.time()
-    for w in range(2):
-        xw, yw = get_batch(train_data, 100 + w)
-        w_x = Tensor(xw[:micro_batch_size], device=params[0].device)
-        w_y = Tensor(yw[:micro_batch_size], device=params[0].device)
-        w_lr = Tensor([max_lr], device=params[0].device)
-        w_loss = train_step(w_x, w_y, w_lr)
-        Device[Device.DEFAULT].synchronize()
-        w_loss_val = float(w_loss.cast(dtypes.float).item())
-        if math.isnan(w_loss_val) or math.isinf(w_loss_val):
-            raise RuntimeError(f"JIT warmup step {w + 1} produced invalid loss: {w_loss_val}")
-
-    # JIT warmup for val_step
-    w_vx, w_vy = get_batch(valid_data, 100)
-    w_vx_tensor = Tensor(w_vx[:micro_batch_size], device=params[0].device)
-    w_vy_tensor = Tensor(w_vy[:micro_batch_size], device=params[0].device)
-    _ = val_step(w_vx_tensor, w_vy_tensor)
-    Device[Device.DEFAULT].synchronize()
-
-    # CRITICAL: Harness telemetry log string
-    sys.stderr.write(f"[train_production.py] JIT Warmup complete in {time.time() - w_start:.2f}s\n")
-
-    os.makedirs(args.checkpoint_dir, exist_ok=True)
-    step_times = []
+    device = optimizer.device
+    steady_time_sec = 0.0
+    steady_steps = 0
+    steady_tokens = 0
+    steady_flops = 0.0
     last_loss_val = 0.0
+    last_grad_norm = 0.0
+    val_loss: float | None = None
     best_val_loss = float("inf")
     patience_counter = 0
+    nan_detected = False
+    stop_early = False
 
-    # Production Training Loop
-    for step in range(start_step, args.total_steps + 1):
-        Tensor.training = True
-        cur_lr = get_lr_schedule(step, args.total_steps, warmup_iters, max_lr, min_lr)
-        lr_tensor = Tensor([cur_lr], device=params[0].device)
+    # Build phase step boundaries
+    phase_bounds: list[tuple[int, int, CurriculumPhase]] = []
+    cur_start = 1
+    for p in phases:
+        cur_end = cur_start + p.steps - 1
+        phase_bounds.append((cur_start, cur_end, p))
+        cur_start = cur_end + 1
 
-        x_b, y_b = get_batch(train_data, step)
-        x_m = Tensor(x_b[:micro_batch_size], device=params[0].device)
-        y_m = Tensor(y_b[:micro_batch_size], device=params[0].device)
+    active_ds = first_ds
+    for p_start, p_end, phase in phase_bounds:
+        if stop_early or start_step > p_end:
+            continue
 
-        t0 = time.time()
-        loss_tensor = train_step(x_m, y_m, lr_tensor)
-        Device[Device.DEFAULT].synchronize()
-        step_loss = float(loss_tensor.cast(dtypes.float).item())
-        t1 = time.time()
+        phase_begin = max(start_step, p_start)
+        phase_ds = phase.dataset or first_ds
+        if phase_ds != active_ds or phase.data_dir is not None:
+            train_data, valid_data, _, _ = load_dataset_split(phase_ds, phase.data_dir, model.raw_vocab_size)
+            active_ds = phase_ds
 
-        step_ms = (t1 - t0) * 1000.0
-        step_times.append(step_ms)
+        mb = phase.micro_batch_size
+        ga = phase.grad_accumulation_steps
+        seq_len = phase.sequence_length
+        eff_batch = mb * ga
+        phase_max_lr = phase.learning_rate if phase.learning_rate is not None else first_lr
+        phase_min_lr = phase_max_lr * 0.1
+        phase_warmup = phase.warmup_steps if phase.warmup_steps is not None else max(1, int(phase.steps * 0.05))
+        if phase.steps <= 20 and phase.warmup_steps is None:
+            phase_warmup = 0
 
-        total_steps = args.total_steps
-        if step == start_step or step == total_steps or step % 1000 == 0 or step % args.eval_interval == 0:
-            last_loss_val = step_loss
-            tokens_per_sec = (eff_batch_size * seq_len) / (step_ms / 1000.0) if step_ms > 0 else 0.0
+        print(
+            f"📌 Phase {phase.phase} ({phase.name}): steps {phase_begin}..{p_end} | "
+            f"MB={mb} GA={ga} (Eff={eff_batch}) SeqLen={seq_len} LR={phase_max_lr:.3e} Dataset={phase_ds}",
+            flush=True,
+        )
 
-            if not disable_debug and (step == start_step or step == total_steps or step % 1000 == 0 or step % args.eval_interval == 0):
-                print(f"Step {step:6d} / {total_steps} | Loss: {last_loss_val:.4f} | Tok/sec: {tokens_per_sec:.0f}", flush=True)
+        train_sampler = BatchSampler(train_data, seq_len=seq_len, seed=args.seed + phase.phase)
+        val_sampler = BatchSampler(valid_data, seq_len=seq_len, seed=args.seed + 10_000 + phase.phase)
 
-        # Checkpointing & Validation Eval
-        if step % args.eval_interval == 0 or step == args.total_steps:
-            Tensor.training = False
-            total_val_loss = 0.0
-            for v_idx in range(val_steps):
-                x_v, y_v = get_batch(valid_data, step * val_steps + v_idx + 1000)
-                x_v_tensor = Tensor(x_v[:micro_batch_size], device=params[0].device)
-                y_v_tensor = Tensor(y_v[:micro_batch_size], device=params[0].device)
-                v_loss_tensor = val_step(x_v_tensor, y_v_tensor)
-                Device[Device.DEFAULT].synchronize()
-                total_val_loss += float(v_loss_tensor.cast(dtypes.float).item())
+        accum_fn, opt_fn, single_fn, val_fn, step_loss = make_step_functions(model, optimizer, ga, use_jit=use_jit)
+        warmup_and_restore(
+            model=model,
+            optimizer=optimizer,
+            train_sampler=train_sampler,
+            val_sampler=val_sampler,
+            micro_batch_size=mb,
+            grad_accum_steps=ga,
+            max_lr=phase_max_lr,
+            accum_fn=accum_fn,
+            opt_fn=opt_fn,
+            single_fn=single_fn,
+            val_fn=val_fn,
+            step_loss=step_loss,
+            resumed_opt_snapshot=resumed_opt_snapshot if phase_begin == start_step else None,
+        )
+        resumed_opt_snapshot = None
 
-            val_loss = total_val_loss / val_steps
-            eval_tokens = val_steps * micro_batch_size * seq_len
-            print(f"📊 Validation Loss at step {step} ({val_steps} steps | {eval_tokens:,} tokens): {val_loss:.4f}", flush=True)
+        flops_per_step = compute_transformer_flops(model.config, param_count, eff_batch, seq_len)
+        window_steps = 0
+        window_start_time = time.perf_counter()
 
-            Tensor.training = True
-            Device[Device.DEFAULT].synchronize()
+        for step in range(phase_begin, p_end + 1):
+            local_step = step - p_start + 1
+            cur_lr = get_lr_schedule(local_step, phase.steps, phase_warmup, phase_max_lr, phase_min_lr)
+            lr_tensor = Tensor([cur_lr], dtype=dtypes.float32, device=device).realize()
 
-            ckpt_path = os.path.join(args.checkpoint_dir, f"model_{args.model_size.lower()}_step_{step}.safetensors")
-            save_checkpoint(model, optimizer, step, ckpt_path)
-            Device[Device.DEFAULT].synchronize()
+            is_log_step = step == phase_begin or step == p_end or step % args.log_interval == 0 or step % eval_interval == 0
 
-            if patience > 0:
-                if val_loss < best_val_loss - 1e-4:
-                    best_val_loss = val_loss
-                    patience_counter = 0
-                else:
-                    patience_counter += 1
+            if ga > 1:
+                for _ in range(ga):
+                    xb, yb = train_sampler.next_batch(mb)
+                    accum_fn(Tensor(xb, device=device), Tensor(yb, device=device))
+                if is_log_step:
+                    # step_loss is already realized by final accum_step; reading before opt_fn avoids extra copy
+                    last_loss_val = float(step_loss.item())
+                grad_norm_t = opt_fn(lr_tensor)
+            else:
+                xb, yb = train_sampler.next_batch(mb)
+                loss_t, grad_norm_t = single_fn(Tensor(xb, device=device), Tensor(yb, device=device), lr_tensor)
+                if is_log_step:
+                    last_loss_val = float(loss_t.item())
+
+            window_steps += 1
+
+            # Sync at step 1 (exclude 1st step overhead from steady-state benchmark), log steps, and eval/end steps
+            if step == phase_begin and p_end > phase_begin:
+                Device[device].synchronize()
+                last_grad_norm = float(grad_norm_t.item())
+                if math.isnan(last_loss_val) or math.isinf(last_loss_val):
+                    nan_detected = True
+                    raise RuntimeError(f"NaN/Inf loss detected at step {step}: {last_loss_val}")
+                if not disable_debug:
                     print(
-                        f"⚠️ Validation loss did not improve (best: {best_val_loss:.4f}). Early stopping patience: {patience_counter}/{patience}",
+                        f"Step {step:6d} / {total_steps} | Loss: {last_loss_val:.4f} | GradNorm: {last_grad_norm:.3f} | LR: {cur_lr:.3e}",
                         flush=True,
                     )
-                    if patience_counter >= patience:
-                        print(
-                            f"🛑 Early stopping triggered at step {step}: Validation loss failed to improve for {patience} consecutive evaluations.",
-                            flush=True,
-                        )
-                        break
+                window_steps = 0
+                window_start_time = time.perf_counter()
+            elif is_log_step:
+                Device[device].synchronize()
+                window_dt = time.perf_counter() - window_start_time
+                last_grad_norm = float(grad_norm_t.item())
 
-    avg_step_ms = float(np.mean(step_times[1:])) if len(step_times) > 1 else (float(np.mean(step_times)) if step_times else 0.0)
-    avg_tput = eff_batch_size / (avg_step_ms / 1000.0) if avg_step_ms > 0 else 0.0
-    avg_gflops = ((flops_per_step / (avg_step_ms / 1000.0)) / 1e9) if avg_step_ms > 0 else 0.0
-    avg_mfu = (avg_gflops / 330000.0) * 100.0
+                if math.isnan(last_loss_val) or math.isinf(last_loss_val):
+                    nan_detected = True
+                    raise RuntimeError(f"NaN/Inf loss detected at step {step}: {last_loss_val}")
+
+                if window_steps > 0 and window_dt > 0:
+                    steady_time_sec += window_dt
+                    steady_steps += window_steps
+                    steady_tokens += window_steps * eff_batch * seq_len
+                    steady_flops += window_steps * flops_per_step
+                    tok_sec = (window_steps * eff_batch * seq_len) / window_dt
+                    step_ms_win = (window_dt / window_steps) * 1000.0
+                else:
+                    tok_sec = 0.0
+                    step_ms_win = 0.0
+
+                if not disable_debug:
+                    print(
+                        f"Step {step:6d} / {total_steps} | Loss: {last_loss_val:.4f} | GradNorm: {last_grad_norm:.3f} | "
+                        f"LR: {cur_lr:.3e} | Step: {step_ms_win:.1f}ms | Tok/s: {tok_sec:.0f}",
+                        flush=True,
+                    )
+                window_steps = 0
+                window_start_time = time.perf_counter()
+
+            # Validation & Checkpointing
+            if step % eval_interval == 0 or step == total_steps:
+                val_loss = evaluate_validation(val_fn, val_sampler, mb, val_steps, device)
+                eval_tokens = val_steps * mb * seq_len
+                print(f"📊 Validation Loss at step {step} ({val_steps} steps | {eval_tokens:,} tokens): {val_loss:.4f}", flush=True)
+
+                if not args.no_save:
+                    ckpt_path = os.path.join(checkpoint_dir, f"model_{args.model_size.lower()}_step_{step}.safetensors")
+                    save_checkpoint(model, optimizer, step, phase.phase, phase_ds, ckpt_path)
+
+                if patience > 0:
+                    if val_loss < best_val_loss - 1e-4:
+                        best_val_loss = val_loss
+                        patience_counter = 0
+                    else:
+                        patience_counter += 1
+                        print(f"⚠️ Validation did not improve (best: {best_val_loss:.4f}). Patience: {patience_counter}/{patience}", flush=True)
+                        if patience_counter >= patience:
+                            print(f"🛑 Early stopping triggered at step {step}.", flush=True)
+                            stop_early = True
+                            break
+
+                # Exclude eval/save duration from training throughput window
+                Device[device].synchronize()
+                window_steps = 0
+                window_start_time = time.perf_counter()
+
+    avg_step_ms = (steady_time_sec / steady_steps) * 1000.0 if steady_steps > 0 else 0.0
+    avg_tokens_per_sec = (steady_tokens / steady_time_sec) if steady_time_sec > 0 else 0.0
+    last_phase = phases[-1]
+    last_eff_batch = last_phase.micro_batch_size * last_phase.grad_accumulation_steps
+    avg_samples_per_sec = avg_tokens_per_sec / max(1, last_phase.sequence_length)
+    avg_gflops = ((steady_flops / steady_time_sec) / 1e9) if steady_time_sec > 0 else 0.0
+    avg_mfu = (avg_gflops / 330_000.0) * 100.0
 
     end_time = time.time()
     end_datetime = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -623,33 +740,31 @@ def main():
         "total_elapsed_sec": round(total_elapsed_sec, 2),
         "total_elapsed_formatted": total_elapsed_formatted,
         "step_time_ms": round(avg_step_ms, 3),
+        "tokens_per_sec": round(avg_tokens_per_sec, 1),
+        "samples_per_sec": round(avg_samples_per_sec, 2),
         "peak_gflops": round(avg_gflops, 1),
         "mfu_pct": round(avg_mfu, 2),
-        "avg_bandwidth_gbps": 0.0,
         "final_loss": round(last_loss_val, 4),
-        "nan_detected": False,
+        "grad_norm": round(last_grad_norm, 4),
+        "nan_detected": nan_detected,
         "jit_active": use_jit,
         "llrd_active": use_llrd,
         "llrd_decay": llrd_decay if use_llrd else 1.0,
-        "micro_batch_size": micro_batch_size,
-        "grad_accumulation_steps": grad_accum_steps,
-        "effective_batch_size": eff_batch_size,
+        "micro_batch_size": last_phase.micro_batch_size,
+        "grad_accumulation_steps": last_phase.grad_accumulation_steps,
+        "effective_batch_size": last_eff_batch,
+        "sequence_length": last_phase.sequence_length,
         "padded_vocab_size": model.vocab_size,
-        "val_loss": round(val_loss, 4) if "val_loss" in locals() else None,
+        "num_params": param_count,
+        "val_loss": round(val_loss, 4) if val_loss is not None else None,
         "val_steps": val_steps,
-        "val_tokens": val_steps * micro_batch_size * seq_len,
     }
 
     print("\n=======================================================", flush=True)
     print(f"🏆 {args.model_size} PRODUCTION TRAINING COMPLETE!", flush=True)
-    print("=======================================================", flush=True)
-    print(f"Start Time: {start_datetime}", flush=True)
-    print(f"End Time:   {end_datetime}", flush=True)
-    print(f"Total Run Duration: {total_elapsed_formatted} ({total_elapsed_sec:.2f}s)", flush=True)
-    print(f"Average Step Time: {avg_step_ms:.2f} ms", flush=True)
-    print(f"Average Throughput: {avg_tput:.1f} samples/sec", flush=True)
-    print(f"Average Compute: {avg_gflops:.1f} GFLOPS ({avg_gflops / 1000.0:.2f} TFLOPS)", flush=True)
-    print(f"Average MFU: {avg_mfu:.2f}% (Target: ~35%)", flush=True)
+    print(f"Duration: {total_elapsed_formatted} ({total_elapsed_sec:.2f}s)", flush=True)
+    print(f"Avg Step Time: {avg_step_ms:.2f} ms | Throughput: {avg_tokens_per_sec:,.0f} tok/s ({avg_samples_per_sec:.1f} smp/s)", flush=True)
+    print(f"Avg Compute: {avg_gflops:.1f} GFLOPS ({avg_gflops / 1000.0:.2f} TFLOPS) | MFU: {avg_mfu:.2f}%", flush=True)
     print("=======================================================\n", flush=True)
 
     sys.stdout.write("\n=== HARNESS TELEMETRY METRICS ===\n")

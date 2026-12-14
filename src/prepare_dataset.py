@@ -94,6 +94,25 @@ def verify_dataset(data_dir: str, min_train_tokens: int = 10_000, min_valid_toke
     return True
 
 
+def _assert_vocab_maps_match(*dirs: str) -> None:
+    """Verify that all source directories share identical new_to_orig vocabulary mappings before blending."""
+    ref_dir = None
+    ref_mapping = None
+    for d in dirs:
+        vmap_path = os.path.join(d, "vocab_map.json")
+        if not os.path.exists(vmap_path):
+            raise FileNotFoundError(f"Missing vocab_map.json in '{d}'. Re-run preparation with matching --vocab-map-in.")
+        with open(vmap_path) as f:
+            mapping = json.load(f).get("new_to_orig", [])
+        if ref_mapping is None:
+            ref_dir, ref_mapping = d, mapping
+        elif mapping != ref_mapping:
+            raise ValueError(
+                f"Vocabulary map mismatch between '{ref_dir}' ({len(ref_mapping)} tokens) and '{d}' ({len(mapping)} tokens). "
+                "Re-generate with `--force` and aligned `--vocab-map-in` before blending."
+            )
+
+
 def remediate_dataset(data_dir: str):
     """Clean up corrupted or stale generated dataset artifacts in data_dir while preserving raw parquet downloads."""
     data_dir = os.path.abspath(data_dir)
@@ -590,6 +609,8 @@ def prepare_custom_blend(
             force=force,
             vocab_map_in=bc_vocab_map if os.path.exists(bc_vocab_map) else None,
         )
+
+    _assert_vocab_maps_match(bookcorpus_dir, fineweb_edu_dir)
 
     os.makedirs(target_dir, exist_ok=True)
     remediate_dataset(target_dir)
@@ -1128,6 +1149,8 @@ def prepare_router_blend(
             vocab_map_in=synth_vocab if os.path.exists(synth_vocab) else None,
         )
 
+    _assert_vocab_maps_match(synth_dir, hermes_dir, json_pretrain_dir)
+
     os.makedirs(target_dir, exist_ok=True)
     remediate_dataset(target_dir)
 
@@ -1169,14 +1192,21 @@ def prepare_router_blend(
     json_max_b = len(json_mmap) // block_size
 
     # Loop indices if target requirement exceeds source tokens
-    blocks = [("synth", i % synth_max_b) for i in range(synth_b_count)] + [("hermes", i % hermes_max_b) for i in range(hermes_b_count)] + [("json", i % json_max_b) for i in range(json_b_count)]
+    blocks = (
+        [("synth", i % synth_max_b) for i in range(synth_b_count)]
+        + [("hermes", i % hermes_max_b) for i in range(hermes_b_count)]
+        + [("json", i % json_max_b) for i in range(json_b_count)]
+    )
     rng = np.random.default_rng(seed=42)
     rng.shuffle(blocks)
 
     total_blocks = len(blocks)
     actual_train_tokens = total_blocks * block_size
 
-    print(f"Blending 40% Synth-APIGen ({synth_b_count * block_size:,} tokens) + 40% Hermes FC ({hermes_b_count * block_size:,} tokens) + 20% JSONPretrain ({json_b_count * block_size:,} tokens) = {actual_train_tokens:,} total tokens...", flush=True)
+    print(
+        f"Blending 40% Synth-APIGen ({synth_b_count * block_size:,} tokens) + 40% Hermes FC ({hermes_b_count * block_size:,} tokens) + 20% JSONPretrain ({json_b_count * block_size:,} tokens) = {actual_train_tokens:,} total tokens...",
+        flush=True,
+    )
 
     train_bin = os.path.join(target_dir, "train_trimmed.bin")
     train_fallback = os.path.join(target_dir, "train.bin")
@@ -1506,7 +1536,8 @@ def main():
             target_dir=hermes_path,
             min_count=args.min_count,
             force=args.force,
-            vocab_map_in=args.vocab_map_in or (os.path.join(synth_path, "vocab_map.json") if os.path.exists(os.path.join(synth_path, "vocab_map.json")) else None),
+            vocab_map_in=args.vocab_map_in
+            or (os.path.join(synth_path, "vocab_map.json") if os.path.exists(os.path.join(synth_path, "vocab_map.json")) else None),
         )
 
     if dataset_choice in ["all", "json-pretrain"]:

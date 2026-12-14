@@ -201,24 +201,27 @@ def flatten_and_remap_batch(
     lut: np.ndarray | None,
     target_dtype: np.dtype,
     new_eos_id: int = 0,
-) -> np.ndarray:
-    """Remap tokens and insert EOS token ID per document into a 1D numpy array of target_dtype."""
+    valid_mask_lut: np.ndarray | None = None,
+) -> tuple[np.ndarray, int]:
+    """Remap tokens and insert EOS token ID per document into a 1D numpy array, returning (array, oov_count)."""
     if len(flat_raw) == 0:
-        return np.array([], dtype=target_dtype)
+        return np.array([], dtype=target_dtype), 0
 
+    oov_count = 0
     if lut is not None:
         lut_size = len(lut)
-        max_id = int(flat_raw.max()) if len(flat_raw) > 0 else 0
-        if max_id >= lut_size:
-            valid_flat = np.where(flat_raw < lut_size, flat_raw, 0)
-            mapped_raw = lut[valid_flat]
+        in_bounds = flat_raw < lut_size
+        valid_flat = np.where(in_bounds, flat_raw, 0)
+        mapped_raw = lut[valid_flat]
+        if valid_mask_lut is not None:
+            oov_count = int(np.count_nonzero(~in_bounds) + np.count_nonzero(~valid_mask_lut[valid_flat]))
         else:
-            mapped_raw = lut[flat_raw]
+            oov_count = int(np.count_nonzero(~in_bounds))
     else:
         mapped_raw = flat_raw.astype(target_dtype, copy=False)
 
     if eos_id is None:
-        return mapped_raw.astype(target_dtype, copy=False)
+        return mapped_raw.astype(target_dtype, copy=False), oov_count
 
     num_docs = len(doc_lens)
     total_tokens = len(flat_raw) + num_docs
@@ -228,7 +231,7 @@ def flatten_and_remap_batch(
     write_indices = np.arange(len(flat_raw), dtype=np.int64) + doc_idx
     result[write_indices] = mapped_raw
 
-    return result
+    return result, oov_count
 
 
 def save_vocab_map(
@@ -450,7 +453,9 @@ def main():
         counts = np.zeros(vocab_size, dtype=np.int64)
 
         for p in resolved_paths:
-            for text_batch in stream_text_batches(p, file_type=file_type, json_field=args.json_field, parquet_column=args.parquet_column, separator=args.separator, batch_size=5000):
+            for text_batch in stream_text_batches(
+                p, file_type=file_type, json_field=args.json_field, parquet_column=args.parquet_column, separator=args.separator, batch_size=5000
+            ):
                 if not text_batch:
                     continue
                 batch_encoded = tokenizer.encode_batch(text_batch)
@@ -494,14 +499,18 @@ def main():
 
     # Prepare Lookup Table (LUT) for remapping if active
     lut = None
+    valid_mask_lut = None
+    fallback_id = 0
     new_eos_id = eos_id if eos_id is not None else 0
     if orig_to_new is not None:
         max_orig_id = max(vocab_size, max(orig_to_new.keys()) + 1) if orig_to_new else vocab_size
         fallback_id = orig_to_new.get(eos_id, 0) if eos_id is not None else 0
         lut = np.full(max_orig_id, fallback_id, dtype=target_dtype)
+        valid_mask_lut = np.zeros(max_orig_id, dtype=bool)
         for orig_id, new_id in orig_to_new.items():
             if orig_id < max_orig_id:
                 lut[orig_id] = new_id
+                valid_mask_lut[orig_id] = True
         if eos_id is not None:
             new_eos_id = orig_to_new.get(eos_id, 0)
 
@@ -512,12 +521,15 @@ def main():
     num_docs = 0
     raw_tok_count = 0
     final_tok_count = 0
+    oov_tok_count = 0
     first_sample_doc = None
 
     if out_format == "bin":
         with open(args.output, "wb") as f_out:
             for p in resolved_paths:
-                for text_batch in stream_text_batches(p, file_type=file_type, json_field=args.json_field, parquet_column=args.parquet_column, separator=args.separator, batch_size=5000):
+                for text_batch in stream_text_batches(
+                    p, file_type=file_type, json_field=args.json_field, parquet_column=args.parquet_column, separator=args.separator, batch_size=5000
+                ):
                     if not text_batch:
                         continue
                     batch_encoded = tokenizer.encode_batch(text_batch)
@@ -532,14 +544,16 @@ def main():
                     raw_tok_count += len(flat_raw)
                     num_docs += len(doc_lens)
 
-                    chunk_arr = flatten_and_remap_batch(
+                    chunk_arr, chunk_oov = flatten_and_remap_batch(
                         flat_raw=flat_raw,
                         doc_lens=doc_lens,
                         eos_id=eos_id if args.add_eos else None,
                         lut=lut,
                         target_dtype=target_dtype,
                         new_eos_id=new_eos_id,
+                        valid_mask_lut=valid_mask_lut,
                     )
+                    oov_tok_count += chunk_oov
                     if len(chunk_arr) > 0:
                         chunk_arr.tofile(f_out)
                         final_tok_count += len(chunk_arr)
@@ -550,7 +564,9 @@ def main():
     elif out_format == "npy":
         all_chunks = []
         for p in resolved_paths:
-            for text_batch in stream_text_batches(p, file_type=file_type, json_field=args.json_field, parquet_column=args.parquet_column, separator=args.separator, batch_size=5000):
+            for text_batch in stream_text_batches(
+                p, file_type=file_type, json_field=args.json_field, parquet_column=args.parquet_column, separator=args.separator, batch_size=5000
+            ):
                 if not text_batch:
                     continue
                 batch_encoded = tokenizer.encode_batch(text_batch)
@@ -562,14 +578,16 @@ def main():
                 flat_raw = ak.to_numpy(ak.flatten(batch_encoded))
                 raw_tok_count += len(flat_raw)
                 num_docs += len(doc_lens)
-                chunk_arr = flatten_and_remap_batch(
+                chunk_arr, chunk_oov = flatten_and_remap_batch(
                     flat_raw=flat_raw,
                     doc_lens=doc_lens,
                     eos_id=eos_id if args.add_eos else None,
                     lut=lut,
                     target_dtype=target_dtype,
                     new_eos_id=new_eos_id,
+                    valid_mask_lut=valid_mask_lut,
                 )
+                oov_tok_count += chunk_oov
                 if len(chunk_arr) > 0:
                     all_chunks.append(chunk_arr)
                 del batch_encoded, flat_raw, doc_lens, text_batch
@@ -583,7 +601,9 @@ def main():
     elif out_format == "parquet":
         remapped_docs_list = []
         for p in resolved_paths:
-            for text_batch in stream_text_batches(p, file_type=file_type, json_field=args.json_field, parquet_column=args.parquet_column, separator=args.separator, batch_size=5000):
+            for text_batch in stream_text_batches(
+                p, file_type=file_type, json_field=args.json_field, parquet_column=args.parquet_column, separator=args.separator, batch_size=5000
+            ):
                 if not text_batch:
                     continue
                 batch_encoded = tokenizer.encode_batch(text_batch)
@@ -598,7 +618,10 @@ def main():
                 if lut is not None:
                     for doc in batch_encoded:
                         doc_np = ak.to_numpy(doc)
-                        valid_doc = np.where(doc_np < len(lut), doc_np, 0)
+                        in_bounds = doc_np < len(lut)
+                        valid_doc = np.where(in_bounds, doc_np, 0)
+                        if valid_mask_lut is not None:
+                            oov_tok_count += int(np.count_nonzero(~in_bounds) + np.count_nonzero(~valid_mask_lut[valid_doc]))
                         remapped_docs_list.append(lut[valid_doc])
                 else:
                     for doc in batch_encoded:
@@ -611,12 +634,15 @@ def main():
 
     t_save_end = time.time()
     out_size_mb = os.path.getsize(args.output) / (1024 * 1024)
+    oov_pct = (oov_tok_count / raw_tok_count * 100.0) if raw_tok_count > 0 else 0.0
     print(f"Export completed in {t_save_end - t_save_start:.3f}s!")
     print(f"  - Final output path: {args.output}")
     print(f"  - Output size: {out_size_mb:.2f} MB")
     print(f"  - Total token count: {final_tok_count:,}")
     print(f"  - Documents: {num_docs:,}")
     print(f"  - Raw tokens: {raw_tok_count:,}")
+    if lut is not None:
+        print(f"  - OOV tokens mapped to fallback ({fallback_id}): {oov_tok_count:,} ({oov_pct:.4f}%)")
 
     # Decoded sanity check
     if first_sample_doc is not None and len(first_sample_doc) > 0:
@@ -626,7 +652,7 @@ def main():
         preview = sample_text[:200].decode("utf-8", errors="replace")
         print(f"Original Tokens (first 10): {sample_doc[:10]}")
         if orig_to_new is not None:
-            trimmed_sample = [orig_to_new.get(int(tok), 0) for tok in sample_doc[:10]]
+            trimmed_sample = [orig_to_new.get(int(tok), fallback_id) for tok in sample_doc[:10]]
             print(f"Trimmed Tokens (first 10):  {trimmed_sample}")
             recovered = [int(new_to_orig[tok]) for tok in trimmed_sample if tok < len(new_to_orig)]
             decoded_back = tokenizer.decode(recovered).decode("utf-8", errors="replace")
@@ -638,4 +664,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
