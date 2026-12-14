@@ -1,192 +1,36 @@
-# Tinygrad High-Performance Transformer Optimization & Training Engine
+# tiny-train
 
-High-performance, hardware-optimized Transformer model training and inference engine built on [tinygrad](https://github.com/tinygrad/tinygrad). Designed for high-speed training and real-time interactive text generation on NVIDIA Ada Lovelace GPUs.
+Mixed-precision Transformer pretraining, LoRA fine-tuning, optimization harness, and KV-cached inference/TUI chat engine built on `tinygrad` (`v0.14+`).
 
-## Objectives & Target Performance
+## Setup & Verification
 
-- **Target Model Architecture**: 125M Parameter Transformer (`d_model=768`, `n_layers=12`, `n_heads=12`, `d_ff=2048` parameter-matched SwiGLU, `vocab_size=14,080` padded).
-- **End Goal**: Complete a **2.6 Billion token** Chinchilla-optimal pre-training run on FineWeb across 3 curriculum phases.
-
----
-
-## 2-Stage Pipeline Architecture
-
-```text
-┌─────────────────────────────────────────────────────────────┐
-│ 1. HARNESS SUITE (Stage 1: src/harness.py)                  │
-│    ├── Phase 1: Micro-Batch OOM-Safe Sweep                  │
-│    ├── Phase 2: BEAM Compiler Search (BEAM=0 -> 2 -> 4)     │
-│    └── Phase 3: SwiGLU Activation Fusion                    │
-└──────────────────────────────┬──────────────────────────────┘
-                               │ Writes conf/best_config.json
-                               ▼
-┌─────────────────────────────────────────────────────────────┐
-│ 2. MAIN PRODUCTION TRAINER (Stage 2: src/train_production.py)│
-│    ├── Auto-loads conf/curriculum_125M.json (3-Phase Plan)  │
-│    ├── Streams dataset via np.memmap                        │
-│    ├── Global Cosine LR Decay Schedule                      │
-│    └── Safetensors Checkpointing & Validation Loss Evaluation │
-└──────────────────────────────┬──────────────────────────────┘
-                               │ Checkpoints safetensors
-                               ▼
-┌─────────────────────────────────────────────────────────────┐
-│ 3. INTERACTIVE CHAT ENGINE (chat.py / src/chat_engine.py)   │
-│    ├── Stateful JIT Warm @TinyJit Execution                 │
-│    ├── O(1) KV-Cache Rewinding                              │
-│    └── Textual Terminal UI with Live Telemetry Overlay      │
-└─────────────────────────────────────────────────────────────┘
-```
-
----
-
-## Project Structure
-
-```text
-tiny_train/
-├── assets/                   # UI documentation assets & screenshots
-│   └── chat_ui.png           # Interactive Textual TUI screenshot
-├── conf/                     # Configuration files & telemetry output
-│   ├── config.json
-│   ├── best_config.json
-│   └── score.json
-├── src/                      # Source code modules
-│   ├── __init__.py
-│   ├── config.py             # Presets, checkpoint metadata, env setup & FLOPs
-│   ├── chat_engine.py        # Unified JIT Warm LLM Inference & Chat Engine
-│   ├── model.py              # Transformer architecture & first-class LoRA
-│   ├── optim.py              # Mixed-precision FP32-master AdamW & grad clipping
-│   ├── train_production.py   # Production training engine & curriculum runner
-│   ├── harness.py            # Non-destructive optimization & benchmark suite
-│   ├── prepare_dataset.py    # Dataset download, formatting & blend verification
-│   └── retokenize.py         # Dataset tokenization script
-├── chat.py                   # Textual Interactive TUI Chat Application
-├── run.py                    # Inference CLI harness & TUI launcher
-├── checkpoints/              # Checkpoint output directory
-├── data/                     # Training datasets
-├── lint.sh                   # Linter & formatter verification script
-├── pyproject.toml            # Project dependencies & tool configuration
-├── README.md                 # Project documentation
-└── AGENT.md                  # Development guidelines
-```
-
----
-
-## Quick Start & Usage Instructions
-
-### 1. Environment Setup
-
-Ensure `uv` is installed and the environment is active:
 ```bash
-# Install dependencies
 uv sync
-
-# Verify linting & formatting
+DEV=CPU uv run pytest tests/ -v
 ./lint.sh
 ```
 
-### 2. Full Production Training Run (125M with Curriculum on FineWeb 2.6B Tokens)
+## Model Presets (Parameter-Matched SwiGLU)
 
-To launch the full 2.6 Billion token Chinchilla-optimal pre-training run (19,073 steps) with `conf/curriculum_125M.json`:
+| Scale | `d_model` | `n_layers` | `n_heads` | `d_ff` (SwiGLU / GELU) |
+| :--- | :---: | :---: | :---: | :---: |
+| `15M` | 288 | 6 | 6 | 768 / 1152 |
+| `28M` | 512 | 6 | 8 | 1408 / 2048 |
+| `125M` | 768 | 12 | 12 | 2048 / 3072 |
 
-```bash
-BEAM=2 uv run python src/train_production.py --model-size 125M --dataset fineweb --config conf/config.json 2>&1 | tee logs/training_125M_curriculum.log
-```
-
----
-
-### 3. Stage 1: Harness Optimization Suite (`src/harness.py`)
-
-#### Run the Full Transient Optimization Suite:
-Automatically sweeps micro-batch sizes, BEAM compiler levels, and SwiGLU activation fusion, locking winning parameters into `conf/best_config.json`:
-```bash
-uv run python src/harness.py --run-suite
-```
-
-#### Run BEAM & SwiGLU Suite Directly (Skip Micro-Batch Sweep):
-To keep fixed micro-batch size (`MICRO_BATCH_SIZE=64`, `GRAD_ACCUMULATION_STEPS=4`) and go directly to BEAM compiler search & SwiGLU optimization:
-```bash
-BEAM_DEV_TIMEOUT=5 uv run python src/harness.py --run-suite --skip-batch-sweep
-```
-
-#### Run Full Suite with Disk Cache & No BEAM Timeout (Recommended for Production Runs):
-Skips the batch sweep (uses locked config) and removes the BEAM compiler timeout. Pipe output to a numbered log file for audit:
-```bash
-uv run python src/harness.py --run-suite --skip-batch-sweep --no-beam-timeout | tee logs/run.log
-```
-
-#### Run Suite Capped at Specific BEAM Level (e.g. Max BEAM 1):
-Caps the BEAM search level using `--max-beam 1`:
-```bash
-uv run python src/harness.py --run-suite --skip-batch-sweep --no-beam-timeout --max-beam 1 | tee logs/run_beam1.log
-```
-
-#### Run Micro-Batch Sweep Only:
-```bash
-python src/harness.py --sweep-batch
-```
-
-#### Run Baseline Harness Execution:
-```bash
-python src/harness.py
-```
-
-
-
----
-
-## Configuration Reference (`conf/config.json` / `conf/best_config.json`)
-
-| Parameter | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `MICRO_BATCH_SIZE` | `int` | `64` | Physical micro-batch size per GPU step |
-| `GRAD_ACCUMULATION_STEPS` | `int` | `4` | Number of gradient accumulation steps |
-| `DEFAULT_FLOAT` | `str` | `"BFLOAT16"` | Default tensor precision (`"BFLOAT16"`, `"HALF"`, or `"FLOAT"`) |
-| `ALLOW_TF32` | `int` | `1` | Enable TensorFloat-32 math on Ada/Ampere GPUs |
-| `BEAM` | `int` | `0` | BEAM compiler search depth (`0`, `2`, `4`) |
-| `JIT` | `int` | `1` | Enable `@TinyJit` graph compilation |
-| `USE_SWIGLU` | `int` | `1` | Enable SwiGLU gated activation MLP blocks |
-| `USE_ROPE` | `int` | `1` | Enable Rotary Position Embeddings |
-| `PAD_VOCAB_MULTIPLE` | `int` | `128` | Vocab size padding alignment multiple |
-| `SEQUENCE_LENGTH` | `int` | `256` | Input token sequence length |
-| `LEARNING_RATE` | `float` | `0.001` | Peak learning rate for Cosine decay schedule |
-| `D_MODEL` | `int` | `768` | Transformer hidden dimension (125M model) |
-| `N_LAYERS` | `int` | `12` | Number of Transformer layers |
-| `N_HEADS` | `int` | `12` | Number of attention heads |
-| `D_FF` | `int` | `2048` | Feed-forward inner dimension (parameter-matched SwiGLU) |
-
----
-
-## Verification & Troubleshooting
-
-- **Linting & Code Formatting**: Run `./lint.sh` before submitting code changes.
-- **Check score telemetry**: Detailed execution telemetry is exported to `conf/score.json` after harness runs.
-
----
-
-## 💬 Interactive Textual TUI Chat Application
-
-An interactive, multi-turn TUI chat interface powered by **Textual** and **`uv`**. It pre-compiles `@TinyJit` execution graphs at application startup and uses 1-token warm prompt streaming to eliminate all JIT compilation pauses across multi-turn dialogue.
-
-![Interactive Textual Chat TUI](assets/chat_ui.png)
-
-### Launching the Chat TUI
+## Usage
 
 ```bash
-# Launch interactive chat directly
-uv run python chat.py
+# Pretraining (BF16 compute + FP32 master weights & CE, split-@TinyJit grad accum)
+BEAM=2 uv run python src/train_production.py --model-size 125M --dataset fineweb
 
-# Launch interactive chat via run.py
-uv run python run.py --checkpoint checkpoints/model_125m_step_5500.safetensors --dataset fineweb --interactive
+# Non-destructive 3-phase optimization sweep -> writes conf/best_config.json
+uv run python src/harness.py --run-suite --model-size 125M
+
+# LoRA fine-tuning + fused safetensors export
+uv run python src/finetune.py --base-checkpoint checkpoints/model_125m_step_5500.safetensors
+
+# CLI inference & interactive Textual TUI chat
+uv run python run.py --prompt "Once upon a time" --max-tokens 100
+uv run python chat.py --model-size 125M
 ```
-
-### Key TUI Features & Controls
-
-- **100% Warm `@TinyJit` Startup**: Pre-compiles GPU kernels and captures JIT graphs during startup to deliver **66ms – 150ms TTFT** and **~76 tokens/sec** instant generation.
-- **Dynamic Telemetry Header**: Live overlay displaying KV-cache window usage (`[████░░░░] 412/1024`), TTFT latency, tok/sec generation speed, VRAM usage, and active status.
-- **$O(1)$ KV Cache Position Rewinding**: Instant context reset (`/clear`), turn popping (`/pop`), and turn retrying (`/retry`) without re-loading model weights.
-- **Slash Commands**:
-  - **Generation**: `/temp <float>`, `/top_p <float>`, `/top_k <int>`, `/tokens <int>`, `/params`
-  - **Context**: `/clear`, `/system <text>`, `/pop`, `/context`, `/retry`
-  - **File I/O**: `/load <path>`, `/save <path>`, `/export [path]`, `/exec <cmd>`
-  - **Telemetry**: `/stats`, `/bench`, `/profile`
-  - **UI Controls**: `/help`, `/markdown`, `/compact`, `/copy`, `/exit`
